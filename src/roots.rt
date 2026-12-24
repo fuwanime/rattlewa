@@ -45,7 +45,7 @@ pub fn system_certificates() -> Option<Vec<Vec<u8>>> {
 }
 
 /// A `client::Roots` holding every authority in the system bundle.
-pub fn system_roots() -> Result<client::Roots, client::RootsError> {
+pub fn system_roots() -> Result<client::Roots, x509::trust::RootsError> {
     match system_certificates() {
         Some(certificates) => client::Roots::from_der(certificates.iter().map(|certificate| certificate.as_slice())),
         None => Ok(client::Roots::new()),
@@ -54,13 +54,13 @@ pub fn system_roots() -> Result<client::Roots, client::RootsError> {
 
 /// A `client::Roots` from PEM text already in hand: a bundle read from a file
 /// the caller chose, or one embedded in a program.
-pub fn roots_from_pem(text: &str) -> Result<client::Roots, client::RootsError> {
+pub fn roots_from_pem(text: &str) -> Result<client::Roots, x509::trust::RootsError> {
     let certificates = crate::base64::pem_certificates(text);
     client::Roots::from_der(certificates.iter().map(|certificate| certificate.as_slice()))
 }
 
 /// The system roots behind an `Arc`, the shape `ws_transport` takes.
-pub fn shared_system_roots() -> Result<Arc<client::Roots>, client::RootsError> {
+pub fn shared_system_roots() -> Result<Arc<client::Roots>, x509::trust::RootsError> {
     Ok(Arc::new(system_roots()?))
 }
 
