@@ -41,7 +41,7 @@ Status
 
 The protocol core is written: everything from the WebSocket and the Noise
 handshake down to the binary XML codec. **It compiles with the Rattle
-compiler and its tests pass: 55 of 55**, built and run on an Instabox sandbox
+compiler and its tests pass: 56 of 56**, built and run on an Instabox sandbox
 (4 vCPU, 8 GB, AVX2) with the CI-built compiler artifact at commit
 `a43b4aa87c1c0a1c4d4ce4b2f973978d974b2659`:
 
@@ -49,7 +49,7 @@ compiler and its tests pass: 55 of 55**, built and run on an Instabox sandbox
               sha256 of the zip 8054d3fa...fa0b1ee), its std built by stack/rattle-std.sh
     deps      stack crates at main (0c2948e): crypto, compress, http, http2, ws,
               runtime, tls, x509, server, client, foreign
-    result    all 11 stack libraries ok, rattlewa ok, 55/55 tests ok
+    result    all 11 stack libraries ok, rattlewa ok, 56/56 tests ok
     example   examples/bot links and runs; a live connection to web.whatsapp.com
               completes the Noise handshake and the server answers the login
               with a 401 (the test device is not paired), as expected
