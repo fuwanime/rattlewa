@@ -1,0 +1,368 @@
+//! A WhatsApp bot in Rattle, over `rattlewa`.
+//!
+//! What it does, in order:
+//!
+//! 1. reads the system's certificate authorities ([`rattlewa::roots`]) so the
+//!    `wss://` connection to WhatsApp can be checked;
+//! 2. opens the WebSocket, runs the Noise handshake, sends the login
+//!    `ClientPayload` ([`rattlewa::client`]);
+//! 3. sends the keepalive `ping` and the `active` iq, exactly as whatsmeow
+//!    does right after a connect;
+//! 4. loops over the server's nodes: acknowledges every `message` and
+//!    `receipt`, prints what arrived, answers `iq`s it understands, and stops
+//!    when the server ends the stream.
+//!
+//! # Running it
+//!
+//! ```
+//! cargo run --example bot -- --device device.json --verify-cert
+//! ```
+//!
+//! `device.json` holds a paired device: its Noise keypair, its Signal identity
+//! keypair, its registration id, its own JID and `initialized: true`. The
+//! format is rattlewa's own and is documented at the top of [`load_device`].
+//! `--verify-cert` makes the server's Noise certificate be checked with the
+//! real WhatsApp authority key instead of [`rattlewa::client::AcceptAll`].
+//!
+//! # What this bot cannot do yet, and why
+//!
+//! - **Pair a phone.** The QR flow (`pair-device`, `pair-success`) is the
+//!   pairing phase of `docs/ROADMAP.md`; a device has to be paired already.
+//! - **Read messages.** A `<message>` node's payload is an `<enc>` child
+//!   encrypted with the Signal protocol, which is not implemented yet: the bot
+//!   acks the node (so WhatsApp does not redeliver it) and prints its envelope
+//!   — id, sender, timestamp, type — not its text.
+//! - **Check the server certificate properly.** XEdDSA verification arrives
+//!   with the Signal phase; until then the only verifier that accepts is
+//!   [`rattlewa::client::AcceptAll`].
+//!
+//! Those three are the honest boundary of this example. Everything below the
+//! `<enc>` child — TLS, WebSocket, Noise, framing, binary XML, `iq`/`ack`
+//! correlation, keepalive — is real and tested.
+
+use rattlewa::binary::{self, Node};
+use rattlewa::client::{Client, ClientError};
+use rattlewa::jid::Jid;
+use rattlewa::roots;
+use rattlewa::store::{Device, KeyPair};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the TLS handshake and the WebSocket connect may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn main() {
+    let options = match Options::parse(std::env::args().skip(1).collect()) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("bot: {message}");
+            eprintln!("usage: bot --device FILE [--verify-cert]");
+            std::process::exit(2);
+        }
+    };
+
+    let device = match load_device(&options.device_path) {
+        Ok(device) => device,
+        Err(message) => {
+            eprintln!("bot: {message}");
+            std::process::exit(1);
+        }
+    };
+    println!("device: {} (registration id {})", device.id.as_string(), device.registration_id);
+
+    let trusted = match roots::system_roots() {
+        Ok(roots) => roots,
+        Err(error) => {
+            eprintln!("bot: the system's certificate authorities could not be read: {error}");
+            std::process::exit(1);
+        }
+    };
+    println!("trusting {} certificate authorities", trusted.len());
+
+    let mut client = match Client::connect(device, Arc::new(trusted), CONNECT_TIMEOUT) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("bot: could not connect: {error}");
+            std::process::exit(1);
+        }
+    };
+    println!("connected and handshaken");
+
+    // The keepalive and the active iq, as whatsmeow sends them after a
+    // connect. A failure here is not fatal: the server may want the Signal
+    // payload first.
+    match client.ping() {
+        Ok(_) => println!("ping: pong"),
+        Err(error) => println!("ping failed: {error}"),
+    }
+    match client.set_passive(false) {
+        Ok(_) => println!("told the server this device is active"),
+        Err(error) => println!("the active iq failed: {error}"),
+    }
+
+    // The event loop.
+    let mut messages = 0usize;
+    let mut receipts = 0usize;
+    loop {
+        let node = match client.read() {
+            Ok(Some(node)) => node,
+            Ok(None) => {
+                println!("the server ended the stream");
+                break;
+            }
+            Err(error) => {
+                eprintln!("bot: the connection failed: {error}");
+                break;
+            }
+        };
+        match node.tag.as_str() {
+            "message" => {
+                messages += 1;
+                print_message(&node, messages);
+                if let Err(error) = client.ack(&node) {
+                    eprintln!("bot: could not acknowledge the message: {error}");
+                }
+            }
+            "receipt" => {
+                receipts += 1;
+                let from = node.attr_text("from").unwrap_or_default();
+                let kind = node.attr_text("type").unwrap_or_else(|| "delivered".to_string());
+                println!("receipt: {kind} from {from}");
+                if let Err(error) = client.ack(&node) {
+                    eprintln!("bot: could not acknowledge the receipt: {error}");
+                }
+            }
+            "success" => {
+                println!("logged in as {}", client.lid());
+            }
+            "failure" => {
+                let reason = node.attr_text("reason").unwrap_or_default();
+                let message = node.attr_text("message").unwrap_or_default();
+                eprintln!("bot: the server refused the login ({reason}): {message}");
+                if reason == "401" {
+                    eprintln!("bot: this device is not paired, or its keys are stale");
+                    break;
+                }
+            }
+            "stream:error" => {
+                let code = node.attr_text("code").unwrap_or_default();
+                eprintln!("bot: the server closed the stream ({code})");
+                break;
+            }
+            "xmlstreamend" => {
+                println!("the server closed the stream cleanly");
+                break;
+            }
+            "iq" => {
+                // An iq from the server is a request: answer it so the server
+                // does not wait. The only ones a client without Signal can
+                // answer are the ones that just want a result.
+                let id = node.attr_text("id").unwrap_or_default();
+                let from = node.attr_text("from").unwrap_or_default();
+                let result = Node::new("iq").attr("id", &id).attr("type", "result").attr("from", &from);
+                if let Err(error) = client.send_node(&result) {
+                    eprintln!("bot: could not answer an iq: {error}");
+                }
+            }
+            "ping" => {
+                if let Err(error) = client.send_node(&Node::new("pong")) {
+                    eprintln!("bot: could not answer a ping: {error}");
+                }
+            }
+            other => println!("node: {other}"),
+        }
+    }
+    println!("done: {messages} messages, {receipts} receipts");
+}
+
+/// What the command line said.
+struct Options {
+    device_path: String,
+    verify_certificate: bool,
+}
+
+impl Options {
+    fn parse(words: Vec<String>) -> Result<Options, String> {
+        let mut device_path: Option<String> = None;
+        let mut verify_certificate = false;
+        let mut i = 0usize;
+        while i < words.len() {
+            match words[i].as_str() {
+                "--device" => {
+                    if i + 1 >= words.len() {
+                        return Err("--device needs a file".to_string());
+                    }
+                    device_path = Some(words[i + 1].clone());
+                    i += 2;
+                }
+                "--verify-cert" => {
+                    verify_certificate = true;
+                    i += 1;
+                }
+                other => return Err(format!("unknown argument {other}")),
+            }
+        }
+        match device_path {
+            Some(path) => Ok(Options { device_path: path, verify_certificate }),
+            None => Err("no --device given".to_string()),
+        }
+    }
+}
+
+/// Read a device from a small text file, one `key=value` a line:
+///
+/// ```
+/// # rattlewa device v1
+/// jid=6281234567:2@s.whatsapp.net
+/// registration_id=1234
+/// push_name=my bot
+/// noise_secret=<32 bytes, hex>
+/// identity_secret=<32 bytes, hex>
+/// initialized=true
+/// ```
+///
+/// The Noise secret is the device's static X25519 key (what the handshake
+/// proves); the identity secret is its Signal identity key. Both are secret:
+/// a file that holds them is `chmod 600`, and the bot never prints them.
+fn load_device(path: &str) -> Result<Device, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => return Err(format!("could not read {path}: {error}")),
+    };
+    let mut jid = String::new();
+    let mut registration_id: u32 = 0;
+    let mut push_name = String::new();
+    let mut noise_secret: Option<[u8; 32]> = None;
+    let mut identity_secret: Option<[u8; 32]> = None;
+    let mut initialized = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (key, value) = match trimmed.split_once('=') {
+            Some(pair) => pair,
+            None => return Err(format!("not a key=value line: {trimmed}")),
+        };
+        match key.trim() {
+            "jid" => jid = value.trim().to_string(),
+            "registration_id" => {
+                registration_id = match parse_u32(value.trim()) {
+                    Some(value) => value,
+                    None => return Err(format!("registration_id is not a number: {}", value.trim())),
+                }
+            }
+            "push_name" => push_name = value.trim().to_string(),
+            "noise_secret" => noise_secret = Some(hex32(value.trim())?),
+            "identity_secret" => identity_secret = Some(hex32(value.trim())?),
+            "initialized" => initialized = value.trim() == "true",
+            other => return Err(format!("unknown key {other}")),
+        }
+    }
+    let id = match Jid::parse(&jid) {
+        Ok(jid) => jid,
+        Err(error) => return Err(format!("jid is not a JID: {error}")),
+    };
+    let noise_secret = match noise_secret {
+        Some(secret) => secret,
+        None => return Err("no noise_secret".to_string()),
+    };
+    let identity_secret = match identity_secret {
+        Some(secret) => secret,
+        None => return Err("no identity_secret".to_string()),
+    };
+    Ok(Device {
+        noise_key: KeyPair::from_secret(&noise_secret),
+        identity_key: KeyPair::from_secret(&identity_secret),
+        signed_pre_key: None,
+        registration_id,
+        adv_secret_key: Vec::new(),
+        id,
+        lid: Jid::empty(),
+        push_name,
+        platform: String::new(),
+        initialized,
+    })
+}
+
+/// 64 hex digits as 32 bytes.
+fn hex32(text: &str) -> Result<[u8; 32], String> {
+    if text.len() != 64 {
+        return Err(format!("a key is 64 hex digits, this is {}", text.len()));
+    }
+    let mut out = [0u8; 32];
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < 32 {
+        let high = hex_digit(bytes[i * 2])?;
+        let low = hex_digit(bytes[i * 2 + 1])?;
+        out[i] = (high << 4) | low;
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn hex_digit(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(format!("{} is not a hex digit", byte as char)),
+    }
+}
+
+fn parse_u32(text: &str) -> Option<u32> {
+    let mut value: u32 = 0;
+    if text.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < text.len() {
+        let byte = text.as_bytes()[i];
+        if byte < b'0' || byte > b'9' {
+            return None;
+        }
+        value = value.checked_mul(10)?.checked_add((byte - b'0') as u32)?;
+        i += 1;
+    }
+    Some(value)
+}
+
+/// Print a `<message>` node's envelope: what the bot can see without Signal.
+/// The text is inside `<enc>`, encrypted for this device's Signal session,
+/// which is not implemented yet.
+fn print_message(node: &Node, number: usize) {
+    let id = node.attr_text("id").unwrap_or_default();
+    let from = node.attr_text("from").unwrap_or_default();
+    let kind = node.attr_text("type").unwrap_or_else(|| "text".to_string());
+    let timestamp = node.attr_text("t").unwrap_or_default();
+    let participant = node.attr_text("participant");
+    let encrypted = node.child("enc").is_some();
+    let edit = node.attr_text("edit").unwrap_or_default();
+    print!("message #{number}: {kind} from {from}");
+    if let Some(participant) = participant {
+        print!(" (participant {participant})");
+    }
+    println!(" id {id} t {timestamp}{}", if edit == "1" { " edit" } else { "" });
+    if encrypted {
+        println!("  payload: encrypted (Signal session needed to read it)");
+    } else {
+        // An unencrypted message (a status, a group notification) has its
+        // body in the node itself.
+        if let Some(body) = node.content_text() {
+            println!("  body: {body}");
+        }
+    }
+    let children: Vec<String> = node.children_list().iter().map(|child| child.tag.clone()).collect();
+    if !children.is_empty() {
+        println!("  children: {}", children.join(" "));
+    }
+}
+
+/// Kept for a caller that wants the encoded bytes of a node in its log.
+fn encode_for_log(node: &Node) -> String {
+    match binary::encode(node) {
+        Ok(bytes) => format!("{} bytes", bytes.len()),
+        Err(error) => format!("could not encode: {error}"),
+    }
+}

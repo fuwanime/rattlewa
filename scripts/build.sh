@@ -172,6 +172,16 @@ if [ -n "$failed" ]; then
 fi
 echo "rattlewa built: $out/lib/rattlewa.rts"
 
+if [ "${BUILD_EXAMPLE:-0}" = 1 ]; then
+  echo "== example"
+  if link_program bot "$root/examples/bot/main.rt" rattlewa "" > "$out/log/bot.log" 2>&1; then
+    echo "  bot: ok -> $out/programs/bot"
+  else
+    echo "  bot: FAILED: $(first_error "$out/log/bot.log")" >&2
+    exit 1
+  fi
+fi
+
 if [ "${RUN_TESTS:-0}" = 1 ]; then
   echo "== tests"
   if ! build_crate rattlewa "$root/src/lib.rt" "$out/tests" --tests > "$out/log/rattlewa.tests.log" 2>&1; then

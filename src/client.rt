@@ -28,6 +28,12 @@
 //! `docs/ROADMAP.md` is done. Everything around that — the transport, the
 //! handshake, the frame loop, the `iq` and `ack` plumbing, the keepalive — is
 //! real and tested against a stand-in server in this module's tests.
+//!
+//! The server's Noise certificate is checked with the `verifier` the caller
+//! passes: [`AcceptAll`] trusts any signature, and the real XEdDSA verifier
+//! arrives with the Signal phase. The TLS certificate of the WebSocket is
+//! checked separately, against the `client::Roots` the caller passes
+//! ([`crate::roots::system_roots`] reads the system's).
 
 use crate::binary::{self, AttrValue, Node};
 use crate::certificate::{self, SignatureVerifier};
@@ -171,11 +177,22 @@ impl Client<WebSocketTransport> {
     /// roadmap and not implemented yet, so this returns
     /// [`ClientError::Failure`] with reason `not-paired` for such a device.
     pub fn connect(device: Device, roots: Arc<client::Roots>, timeout: Duration) -> Result<Client<WebSocketTransport>, ClientError> {
+        Client::connect_verified(device, roots, timeout, &AcceptAll)
+    }
+
+    /// The same, with a certificate verifier of the caller's choosing: the
+    /// XEdDSA verifier of the Signal phase, or a test one.
+    pub fn connect_verified(
+        device: Device,
+        roots: Arc<client::Roots>,
+        timeout: Duration,
+        verifier: &dyn SignatureVerifier,
+    ) -> Result<Client<WebSocketTransport>, ClientError> {
         if !device.is_registered() {
             return Err(ClientError::Failure { reason: "not-paired".to_string(), message: "this device has no JID: pair it first".to_string() });
         }
         let transport = WebSocketTransport::whatsapp(roots, timeout)?;
-        Client::connect_over(transport, device, &AcceptAll, timeout, None)
+        Client::connect_over(transport, device, verifier, timeout, None)
     }
 }
 
