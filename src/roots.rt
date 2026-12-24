@@ -104,13 +104,13 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_with_a_bad_certificate_keeps_the_good_ones() {
-        // Two bodies that are not certificates at all: every one is skipped,
-        // and an empty set is not an error to build (only a set that could
-        // never be built is).
+    fn a_pem_body_that_is_not_a_certificate_is_an_error() {
+        // `roots_from_pem` is the strict one: a caller's own bundle with a
+        // typo in it should be loud. The system bundle is the lenient one
+        // (`system_roots_reporting`), because a distribution ships a few
+        // certificates this `x509` cannot read.
         let text = "-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n";
-        let roots = roots_from_pem(text).unwrap();
-        assert!(roots.is_empty());
+        assert!(roots_from_pem(text).is_err());
     }
 
     #[test]
