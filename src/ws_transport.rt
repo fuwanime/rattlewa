@@ -46,7 +46,7 @@ impl WebSocketTransport {
         ];
         match client::websocket::connect_secure_with(url, &[], &headers, &options) {
             Ok(connected) => Ok(WebSocketTransport { socket: connected.socket }),
-            Err(error) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("could not open {url}: {error}"))),
+            Err(error) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("could not open {url}: {error:?}"))),
         }
     }
 
