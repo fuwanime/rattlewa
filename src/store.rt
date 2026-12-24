@@ -1,0 +1,222 @@
+//! The device: who this client is on WhatsApp, and what it has to remember.
+//!
+//! A WhatsApp multi-device client is a **companion device**: it has its own
+//! identity key, its own Noise key and a registration id the phone gave it
+//! when they paired. This module holds those values and the store interface
+//! they live behind. It is the Rattle counterpart of whatsmeow's
+//! `store.Device`, cut down to what the handshake needs; sessions, sender
+//! keys, app state and contacts follow in the phases of `docs/ROADMAP.md`.
+//!
+//! ```
+//! use rattlewa::store::{Device, DeviceStore, MemoryStore};
+//!
+//! let device = Device::generate().unwrap();
+//! let mut store = MemoryStore::new();
+//! store.set_device(device);
+//! assert!(store.device().is_some());
+//! ```
+
+use crate::jid::Jid;
+use crate::noise::{self, NoiseError};
+use crypto::{random, x25519};
+use std::fmt;
+
+/// An X25519 keypair: the 32-byte public key and the 32-byte secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPair {
+    /// The public key, as it goes on the wire.
+    pub public: [u8; 32],
+    /// The secret scalar. Never log it.
+    pub secret: [u8; 32],
+}
+
+impl KeyPair {
+    /// A keypair from fresh random bytes.
+    pub fn generate() -> Result<KeyPair, NoiseError> {
+        let (secret, public) = noise::generate_keypair()?;
+        Ok(KeyPair { public, secret })
+    }
+
+    /// The keypair for a secret that is already chosen (a stored key, or a
+    /// test vector).
+    pub fn from_secret(secret: &[u8; 32]) -> KeyPair {
+        KeyPair { public: x25519::public_key(secret), secret: *secret }
+    }
+}
+
+/// A prekey: its id, its public key and, when signed, the identity key's
+/// signature over it (64 bytes, XEdDSA).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreKey {
+    /// The id the server knows the key by.
+    pub id: u32,
+    /// The public key.
+    pub public: [u8; 32],
+    /// The signature over the public key. Empty until the Signal phase signs
+    /// prekeys (see `docs/ROADMAP.md`).
+    pub signature: Vec<u8>,
+}
+
+/// Everything a companion device is and remembers for the protocol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// The Noise static keypair: the client's identity to the WhatsApp server.
+    pub noise_key: KeyPair,
+    /// The Signal identity keypair: the client's identity to other users.
+    pub identity_key: KeyPair,
+    /// The current signed prekey, once one is made.
+    pub signed_pre_key: Option<PreKey>,
+    /// The id the server gives this device's Signal registration.
+    pub registration_id: u32,
+    /// The ADV secret key the server gives after pairing; 32 bytes, or empty.
+    pub adv_secret_key: Vec<u8>,
+    /// This device's own JID, empty until the device is paired.
+    pub id: Jid,
+    /// This device's own LID, empty if the server has not given one.
+    pub lid: Jid,
+    /// The push name the phone set for the account.
+    pub push_name: String,
+    /// The platform string the server reported at pairing.
+    pub platform: String,
+    /// Whether the device is paired and may log in.
+    pub initialized: bool,
+}
+
+/// Why a device could not be made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceError {
+    /// The operating system had no random bytes.
+    NoRandom,
+    /// The registration id could not be drawn (a 16-bit range was empty).
+    NoRegistrationId,
+}
+
+impl fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DeviceError::NoRandom => "the operating system gave no random bytes",
+            DeviceError::NoRegistrationId => "no registration id could be drawn",
+        })
+    }
+}
+
+impl std::error::Error for DeviceError {}
+
+impl Device {
+    /// A fresh, unpaired device: a Noise keypair, an identity keypair and a
+    /// registration id in 1..=16383, as whatsmeow draws it.
+    pub fn generate() -> Result<Device, DeviceError> {
+        let noise_key = match KeyPair::generate() {
+            Ok(pair) => pair,
+            Err(_) => return Err(DeviceError::NoRandom),
+        };
+        let identity_key = match KeyPair::generate() {
+            Ok(pair) => pair,
+            Err(_) => return Err(DeviceError::NoRandom),
+        };
+        let registration_id = draw_registration_id()?;
+        Ok(Device {
+            noise_key,
+            identity_key,
+            signed_pre_key: None,
+            registration_id,
+            adv_secret_key: Vec::new(),
+            id: Jid::empty(),
+            lid: Jid::empty(),
+            push_name: String::new(),
+            platform: String::new(),
+            initialized: false,
+        })
+    }
+
+    /// Whether this device has been paired with a phone.
+    pub fn is_registered(&self) -> bool {
+        self.initialized && !self.id.is_empty()
+    }
+}
+
+fn draw_registration_id() -> Result<u32, DeviceError> {
+    let bytes: [u8; 2] = match random::array() {
+        Ok(bytes) => bytes,
+        Err(_) => return Err(DeviceError::NoRandom),
+    };
+    let value = ((bytes[0] as u32) << 8) | bytes[1] as u32;
+    Ok(value % 16383 + 1)
+}
+
+/// Where a device lives between runs. The real stores (SQLite, a file) keep
+/// it on disk; this library only needs to read and replace it.
+pub trait DeviceStore {
+    /// The stored device, or `None` before one is made.
+    fn device(&self) -> Option<&Device>;
+
+    /// Store a device, replacing the old one.
+    fn set_device(&mut self, device: Device);
+}
+
+/// A store in memory: for tests and for a one-shot client.
+pub struct MemoryStore {
+    device: Option<Device>,
+}
+
+impl MemoryStore {
+    /// An empty store.
+    pub fn new() -> MemoryStore {
+        MemoryStore { device: None }
+    }
+
+    /// A store holding this device.
+    pub fn with_device(device: Device) -> MemoryStore {
+        MemoryStore { device: Some(device) }
+    }
+}
+
+impl Default for MemoryStore {
+    fn default() -> MemoryStore {
+        MemoryStore::new()
+    }
+}
+
+impl DeviceStore for MemoryStore {
+    fn device(&self) -> Option<&Device> {
+        self.device.as_ref()
+    }
+
+    fn set_device(&mut self, device: Device) {
+        self.device = Some(device);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_device_has_fresh_keys_and_an_id() {
+        let one = Device::generate().unwrap();
+        let two = Device::generate().unwrap();
+        assert_ne!(one.noise_key.secret, two.noise_key.secret);
+        assert_ne!(one.identity_key.secret, two.identity_key.secret);
+        assert!(one.registration_id >= 1 && one.registration_id <= 16383);
+        assert!(!one.is_registered());
+        assert_eq!(one.noise_key.public, x25519::public_key(&one.noise_key.secret));
+        assert!(one.signed_pre_key.is_none());
+    }
+
+    #[test]
+    fn a_pair_made_from_a_secret_matches_a_generated_one() {
+        let generated = KeyPair::generate().unwrap();
+        let made = KeyPair::from_secret(&generated.secret);
+        assert_eq!(made, generated);
+    }
+
+    #[test]
+    fn a_memory_store_keeps_one_device() {
+        let mut store = MemoryStore::new();
+        assert!(store.device().is_none());
+        let device = Device::generate().unwrap();
+        let noise = device.noise_key.public;
+        store.set_device(device);
+        assert_eq!(store.device().unwrap().noise_key.public, noise);
+    }
+}

@@ -1,0 +1,4 @@
+[package]
+license = "MPL-2.0"
+description = "A WhatsApp Web multi-device protocol library in Rattle: binary XML, Noise XX, frames, certificates and the handshake"
+repository = "https://github.com/fuwanime/rattlewa"

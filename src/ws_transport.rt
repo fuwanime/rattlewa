@@ -1,0 +1,79 @@
+//! The real transport: a WebSocket to WhatsApp's server.
+//!
+//! WhatsApp's multi-device protocol runs over `wss://web.whatsapp.com/ws/chat`
+//! (whatsmeow's `socket.URL`). This module opens that WebSocket with Open
+//! Rattle's `client` crate, which does TLS 1.3 through `tls` and checks the
+//! certificate chain with `x509` against the roots the caller gives, and hands
+//! the WebSocket to `ws` for RFC 6455 framing.
+//!
+//! There is no built-in root store in `x509`: the caller passes the
+//! certificate authorities it trusts. And the three headers WhatsApp expects
+//! (`Origin`, `Cache-Control`, `Pragma`) are set here, as whatsmeow's
+//! `FrameSocket` sets them.
+
+use crate::transport::Transport;
+use client::Options;
+use std::io;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+use tls::stream::TlsStream;
+use ws::blocking::Socket;
+use ws::decode::Message;
+
+/// WhatsApp's multi-device WebSocket endpoint.
+pub const DEFAULT_URL: &str = "wss://web.whatsapp.com/ws/chat";
+/// The Origin header WhatsApp expects on the WebSocket handshake.
+pub const ORIGIN: &str = "https://web.whatsapp.com";
+
+/// A WebSocket over TLS, as a [`Transport`].
+pub struct WebSocketTransport {
+    socket: Socket<TlsStream<TcpStream>>,
+}
+
+impl WebSocketTransport {
+    /// Open `wss://` `url` with the certificate authorities in `roots`. The
+    /// handshake and the connection share `timeout`; after the WebSocket is
+    /// open, reads wait as long as a message takes.
+    pub fn connect_secure(url: &str, roots: Arc<client::Roots>, timeout: Duration) -> io::Result<WebSocketTransport> {
+        let mut options = Options::default();
+        options.timeout = timeout;
+        options.tls = Some(roots);
+        let headers: [(&str, &str); 3] = [
+            ("Origin", ORIGIN),
+            ("Cache-Control", "no-cache"),
+            ("Pragma", "no-cache"),
+        ];
+        match client::websocket::connect_secure_with(url, &[], &headers, &options) {
+            Ok(connected) => Ok(WebSocketTransport { socket: connected.socket }),
+            Err(error) => Err(io::Error::new(io::ErrorKind::ConnectionRefused, format!("could not open {url}: {error}"))),
+        }
+    }
+
+    /// Open WhatsApp's own endpoint with the roots given.
+    pub fn whatsapp(roots: Arc<client::Roots>, timeout: Duration) -> io::Result<WebSocketTransport> {
+        WebSocketTransport::connect_secure(DEFAULT_URL, roots, timeout)
+    }
+}
+
+impl Transport for WebSocketTransport {
+    fn send_binary(&mut self, data: &[u8]) -> io::Result<()> {
+        self.socket.send_binary(data)
+    }
+
+    fn recv_binary(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            match self.socket.recv()? {
+                None => return Ok(None),
+                Some(Message::Binary(bytes)) => return Ok(Some(bytes)),
+                // WhatsApp sends binary messages only. Anything else is not
+                // part of the protocol; skip it rather than fail the stream.
+                Some(Message::Text(_)) => continue,
+            }
+        }
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        self.socket.close(ws::close::CloseCode::NORMAL, "")
+    }
+}

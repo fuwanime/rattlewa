@@ -1,0 +1,415 @@
+//! The Noise certificate chain WhatsApp's server sends in the handshake.
+//!
+//! In the middle of the Noise handshake the server sends an encrypted
+//! `CertChain` (whatsmeow's `WAWebProtobufsWaCert`): an intermediate
+//! certificate, signed by WhatsApp's Noise certificate authority, and a leaf
+//! certificate signed by the intermediate's key. The leaf's key must equal the
+//! server's static key that Noise just decrypted, and both certificates have a
+//! validity window. This is how the client knows it is talking to WhatsApp and
+//! not to something that only holds a copy of the server's static key.
+//!
+//! What is checked here: the protobuf shape, the signature lengths, the issuer
+//! serial numbers, the key lengths, that the leaf key is the server's static
+//! key, and the validity window. **What is not checked here is the two
+//! signatures themselves.** They are XEdDSA (Ed25519 over a Curve25519 key),
+//! which the `crypto` crate does not have yet; the caller passes a
+//! [`SignatureVerifier`], and without a real one the handshake proves nothing
+//! about the server. `RejectAll` is the verifier that refuses everything, so
+//! an unfinished call path fails loudly instead of trusting anything.
+
+use crate::proto::{Reader, WireType, WireError, Writer};
+use std::fmt;
+
+/// WhatsApp's Noise certificate authority: the public key that signs the
+/// intermediate certificate, from whatsmeow's `handshake.go`.
+pub const WA_CERT_PUB_KEY: [u8; 32] = [
+    0x14, 0x23, 0x75, 0x57, 0x4d, 0x0a, 0x58, 0x71, 0x66, 0xaa, 0xe7, 0x1e, 0xbe, 0x51, 0x64, 0x37,
+    0xc4, 0xa2, 0x8b, 0x73, 0xe3, 0x69, 0x5c, 0x6c, 0xe1, 0xf7, 0xf9, 0x54, 0x5d, 0xa8, 0xee, 0x6b,
+];
+
+/// One certificate of the chain: the details (as bytes, since the signature is
+/// over exactly these bytes) and the signature over them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoiseCertificate {
+    /// Field 1: the encoded `NoiseCertificate.Details`.
+    pub details: Vec<u8>,
+    /// Field 2: 64 bytes of XEdDSA signature over `details`.
+    pub signature: Vec<u8>,
+}
+
+/// What a certificate says about itself, once decoded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CertDetails {
+    /// Field 1: this certificate's serial number.
+    pub serial: u32,
+    /// Field 2: the serial number of the certificate that signed it (0 for the
+    /// one the authority signs).
+    pub issuer_serial: u32,
+    /// Field 3: the public key this certificate vouches for.
+    pub key: Vec<u8>,
+    /// Field 4: Unix seconds before which it is not valid.
+    pub not_before: u64,
+    /// Field 5: Unix seconds after which it is not valid.
+    pub not_after: u64,
+}
+
+/// The chain as it comes off the wire.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CertChain {
+    /// Field 1.
+    pub leaf: NoiseCertificate,
+    /// Field 2.
+    pub intermediate: NoiseCertificate,
+}
+
+/// Checks a signature over a message against a Curve25519 public key: the
+/// XEdDSA verification the certificate chain needs.
+///
+/// The Signal phase of `docs/ROADMAP.md` brings the real one. Until then a
+/// caller passes [`RejectAll`], or its own.
+pub trait SignatureVerifier {
+    /// Whether `signature` is a valid signature of `message` under
+    /// `public_key`. Must not panic on any input.
+    fn verify(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool;
+}
+
+/// A verifier that accepts nothing. Use it where a real verifier is missing:
+/// the handshake then refuses at the certificate, as it should.
+pub struct RejectAll;
+
+impl SignatureVerifier for RejectAll {
+    fn verify(&self, _public_key: &[u8; 32], _message: &[u8], _signature: &[u8; 64]) -> bool {
+        false
+    }
+}
+
+/// Why a certificate chain was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertError {
+    /// The bytes are not valid protobuf.
+    Protobuf(WireError),
+    /// A part of the chain is missing.
+    Missing(&'static str),
+    /// A signature is not 64 bytes long.
+    BadSignatureLength(&'static str, usize),
+    /// A signature did not verify under the key above it.
+    BadSignature(&'static str),
+    /// The intermediate certificate names an issuer other than 0.
+    UnexpectedIssuerSerial(u32),
+    /// A key is not 32 bytes long.
+    BadKeyLength(&'static str, usize),
+    /// The leaf names an issuer that is not the intermediate's serial.
+    SerialMismatch(u32, u32),
+    /// The leaf's key is not the server's static key.
+    KeyMismatch,
+    /// A certificate is not valid yet at the given time.
+    NotYetValid(&'static str),
+    /// A certificate has expired at the given time.
+    Expired(&'static str),
+}
+
+impl fmt::Display for CertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CertError::Protobuf(error) => write!(f, "the certificate is not valid protobuf: {error}"),
+            CertError::Missing(what) => write!(f, "the certificate chain has no {what}"),
+            CertError::BadSignatureLength(which, length) => {
+                write!(f, "the {which} certificate signature is {length} bytes, not 64")
+            }
+            CertError::BadSignature(which) => write!(f, "the {which} certificate signature did not verify"),
+            CertError::UnexpectedIssuerSerial(serial) => {
+                write!(f, "the intermediate certificate names issuer serial {serial}, not 0")
+            }
+            CertError::BadKeyLength(which, length) => {
+                write!(f, "the {which} certificate key is {length} bytes, not 32")
+            }
+            CertError::SerialMismatch(leaf, intermediate) => {
+                write!(f, "the leaf names issuer serial {leaf}, the intermediate is {intermediate}")
+            }
+            CertError::KeyMismatch => f.write_str("the leaf key is not the server's static key"),
+            CertError::NotYetValid(which) => write!(f, "the {which} certificate is not valid yet"),
+            CertError::Expired(which) => write!(f, "the {which} certificate has expired"),
+        }
+    }
+}
+
+impl std::error::Error for CertError {}
+
+impl From<WireError> for CertError {
+    fn from(error: WireError) -> CertError {
+        CertError::Protobuf(error)
+    }
+}
+
+fn parse_noise_certificate(bytes: &[u8]) -> Result<NoiseCertificate, CertError> {
+    let mut cert = NoiseCertificate::default();
+    let mut reader = Reader::new(bytes);
+    while !reader.eof() {
+        let (field, wire) = reader.read_tag()?;
+        if wire != WireType::LengthDelimited {
+            reader.skip(wire)?;
+            continue;
+        }
+        match field {
+            1 => cert.details = reader.read_bytes()?.to_vec(),
+            2 => cert.signature = reader.read_bytes()?.to_vec(),
+            _ => reader.skip(wire)?,
+        }
+    }
+    if cert.details.is_empty() {
+        return Err(CertError::Missing("details"));
+    }
+    Ok(cert)
+}
+
+/// Decode a `CertChain`: the leaf (field 1) and the intermediate (field 2).
+pub fn parse_cert_chain(bytes: &[u8]) -> Result<CertChain, CertError> {
+    let mut leaf: Option<NoiseCertificate> = None;
+    let mut intermediate: Option<NoiseCertificate> = None;
+    let mut reader = Reader::new(bytes);
+    while !reader.eof() {
+        let (field, wire) = reader.read_tag()?;
+        if wire != WireType::LengthDelimited {
+            reader.skip(wire)?;
+            continue;
+        }
+        match field {
+            1 => leaf = Some(parse_noise_certificate(reader.read_bytes()?)?),
+            2 => intermediate = Some(parse_noise_certificate(reader.read_bytes()?)?),
+            _ => reader.skip(wire)?,
+        }
+    }
+    match (leaf, intermediate) {
+        (Some(leaf), Some(intermediate)) => Ok(CertChain { leaf, intermediate }),
+        (None, _) => Err(CertError::Missing("leaf")),
+        (_, None) => Err(CertError::Missing("intermediate")),
+    }
+}
+
+/// Decode a `NoiseCertificate.Details`.
+pub fn parse_details(bytes: &[u8]) -> Result<CertDetails, CertError> {
+    let mut details = CertDetails::default();
+    let mut reader = Reader::new(bytes);
+    while !reader.eof() {
+        let (field, wire) = reader.read_tag()?;
+        match (field, wire) {
+            (1, WireType::Varint) => details.serial = reader.read_varint()? as u32,
+            (2, WireType::Varint) => details.issuer_serial = reader.read_varint()? as u32,
+            (3, WireType::LengthDelimited) => details.key = reader.read_bytes()?.to_vec(),
+            (4, WireType::Varint) => details.not_before = reader.read_varint()?,
+            (5, WireType::Varint) => details.not_after = reader.read_varint()?,
+            (_, wire) => reader.skip(wire)?,
+        }
+    }
+    Ok(details)
+}
+
+fn array64(bytes: &[u8], which: &'static str) -> Result<[u8; 64], CertError> {
+    if bytes.len() != 64 {
+        return Err(CertError::BadSignatureLength(which, bytes.len()));
+    }
+    let mut out = [0u8; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        out[i] = bytes[i];
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn array32(bytes: &[u8], which: &'static str) -> Result<[u8; 32], CertError> {
+    if bytes.len() != 32 {
+        return Err(CertError::BadKeyLength(which, bytes.len()));
+    }
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        out[i] = bytes[i];
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn check_window(details: &CertDetails, now: u64, which: &'static str) -> Result<(), CertError> {
+    if now < details.not_before {
+        return Err(CertError::NotYetValid(which));
+    }
+    if now > details.not_after {
+        return Err(CertError::Expired(which));
+    }
+    Ok(())
+}
+
+/// Check a certificate chain against the server's static key and the clock,
+/// and give back the leaf's details.
+///
+/// `now` is Unix seconds: the caller reads the clock, so this function is pure
+/// and its tests do not depend on the day. `authority` is
+/// [`WA_CERT_PUB_KEY`] unless it is overridden on purpose.
+pub fn verify_cert_chain(
+    chain: &CertChain,
+    server_static: &[u8; 32],
+    now: u64,
+    authority: &[u8; 32],
+    verifier: &dyn SignatureVerifier,
+) -> Result<CertDetails, CertError> {
+    let intermediate_signature = array64(&chain.intermediate.signature, "intermediate")?;
+    let leaf_signature = array64(&chain.leaf.signature, "leaf")?;
+
+    // The authority signs the intermediate; its serial 0 says so.
+    if !verifier.verify(authority, &chain.intermediate.details, &intermediate_signature) {
+        return Err(CertError::BadSignature("intermediate"));
+    }
+    let intermediate = parse_details(&chain.intermediate.details)?;
+    if intermediate.issuer_serial != 0 {
+        return Err(CertError::UnexpectedIssuerSerial(intermediate.issuer_serial));
+    }
+    let intermediate_key = array32(&intermediate.key, "intermediate")?;
+
+    // The intermediate signs the leaf.
+    if !verifier.verify(&intermediate_key, &chain.leaf.details, &leaf_signature) {
+        return Err(CertError::BadSignature("leaf"));
+    }
+    check_window(&intermediate, now, "intermediate")?;
+
+    let leaf = parse_details(&chain.leaf.details)?;
+    if leaf.issuer_serial != intermediate.serial {
+        return Err(CertError::SerialMismatch(leaf.issuer_serial, intermediate.serial));
+    }
+    let leaf_key = array32(&leaf.key, "leaf")?;
+    let mut matches = true;
+    let mut i = 0usize;
+    while i < 32 {
+        if leaf_key[i] != server_static[i] {
+            matches = false;
+        }
+        i += 1;
+    }
+    if !matches {
+        return Err(CertError::KeyMismatch);
+    }
+    check_window(&leaf, now, "leaf")?;
+    Ok(leaf)
+}
+
+/// Encode the details of one certificate; used by the tests and by a test
+/// server that plays WhatsApp's side.
+pub fn encode_details(serial: u32, issuer_serial: u32, key: &[u8; 32], not_before: u64, not_after: u64) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint_field(1, serial as u64);
+    w.varint_field(2, issuer_serial as u64);
+    w.bytes_field(3, key);
+    w.varint_field(4, not_before);
+    w.varint_field(5, not_after);
+    w.into_bytes()
+}
+
+/// Encode one certificate: its details and a 64-byte signature (in the tests,
+/// a placeholder, since no test has the authority's private key).
+pub fn encode_certificate(details: &[u8], signature: &[u8; 64]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.bytes_field(1, details);
+    w.bytes_field(2, signature);
+    w.into_bytes()
+}
+
+/// Encode a chain of the leaf and the intermediate.
+pub fn encode_chain(leaf: &[u8], intermediate: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.message_field(1, leaf);
+    w.message_field(2, intermediate);
+    w.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Writer as ProtoWriter;
+
+    /// Accepts every signature. Only for the tests: the real verifier is the
+    /// XEdDSA one of the Signal phase.
+    struct AcceptAll;
+
+    impl SignatureVerifier for AcceptAll {
+        fn verify(&self, _public_key: &[u8; 32], _message: &[u8], _signature: &[u8; 64]) -> bool {
+            true
+        }
+    }
+
+    fn chain_with(leaf_key: &[u8; 32], leaf_issuer: u32, not_before: u64, not_after: u64) -> Vec<u8> {
+        let inter_key = [7u8; 32];
+        let intermediate = encode_certificate(&encode_details(1, 0, &inter_key, not_before, not_after), &[9u8; 64]);
+        let leaf = encode_certificate(&encode_details(2, leaf_issuer, leaf_key, not_before, not_after), &[8u8; 64]);
+        encode_chain(&leaf, &intermediate)
+    }
+
+    #[test]
+    fn a_good_chain_is_accepted() {
+        let server_static = [5u8; 32];
+        let bytes = chain_with(&server_static, 1, 100, 200);
+        let chain = parse_cert_chain(&bytes).unwrap();
+        let leaf = verify_cert_chain(&chain, &server_static, 150, &WA_CERT_PUB_KEY, &AcceptAll).unwrap();
+        assert_eq!(leaf.serial, 2);
+        assert_eq!(leaf.key, server_static.to_vec());
+        assert_eq!(leaf.not_after, 200);
+    }
+
+    #[test]
+    fn a_chain_for_another_key_is_refused() {
+        let server_static = [5u8; 32];
+        let chain = parse_cert_chain(&chain_with(&[6u8; 32], 1, 100, 200)).unwrap();
+        assert_eq!(
+            verify_cert_chain(&chain, &server_static, 150, &WA_CERT_PUB_KEY, &AcceptAll).unwrap_err(),
+            CertError::KeyMismatch
+        );
+    }
+
+    #[test]
+    fn the_window_is_checked_for_both_certificates() {
+        let server_static = [5u8; 32];
+        let chain = parse_cert_chain(&chain_with(&server_static, 1, 100, 200)).unwrap();
+        assert_eq!(
+            verify_cert_chain(&chain, &server_static, 99, &WA_CERT_PUB_KEY, &AcceptAll).unwrap_err(),
+            CertError::NotYetValid("intermediate")
+        );
+        assert_eq!(
+            verify_cert_chain(&chain, &server_static, 201, &WA_CERT_PUB_KEY, &AcceptAll).unwrap_err(),
+            CertError::Expired("intermediate")
+        );
+    }
+
+    #[test]
+    fn a_leaf_that_names_the_wrong_issuer_is_refused() {
+        let server_static = [5u8; 32];
+        let chain = parse_cert_chain(&chain_with(&server_static, 4, 100, 200)).unwrap();
+        assert_eq!(
+            verify_cert_chain(&chain, &server_static, 150, &WA_CERT_PUB_KEY, &AcceptAll).unwrap_err(),
+            CertError::SerialMismatch(4, 1)
+        );
+    }
+
+    #[test]
+    fn a_rejecting_verifier_stops_the_chain_at_the_intermediate() {
+        let server_static = [5u8; 32];
+        let chain = parse_cert_chain(&chain_with(&server_static, 1, 100, 200)).unwrap();
+        assert_eq!(
+            verify_cert_chain(&chain, &server_static, 150, &WA_CERT_PUB_KEY, &RejectAll).unwrap_err(),
+            CertError::BadSignature("intermediate")
+        );
+    }
+
+    #[test]
+    fn missing_parts_and_short_signatures_are_named() {
+        assert_eq!(parse_cert_chain(&[]).unwrap_err(), CertError::Missing("leaf"));
+        // A leaf with a 10-byte signature.
+        let mut leaf = ProtoWriter::new();
+        leaf.bytes_field(1, b"details");
+        leaf.bytes_field(2, &[0u8; 10]);
+        let intermediate = encode_certificate(b"inter", &[0u8; 64]);
+        let chain = parse_cert_chain(&encode_chain(leaf.as_bytes(), &intermediate)).unwrap();
+        assert_eq!(
+            verify_cert_chain(&chain, &[0u8; 32], 0, &WA_CERT_PUB_KEY, &AcceptAll).unwrap_err(),
+            CertError::BadSignatureLength("leaf", 10)
+        );
+    }
+}

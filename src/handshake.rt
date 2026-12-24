@@ -1,0 +1,431 @@
+//! The client's side of WhatsApp's Noise XX handshake.
+//!
+//! The whole conversation, in order, as whatsmeow's `doHandshake` runs it:
+//!
+//! 1. make an ephemeral X25519 keypair and hash its public key into the
+//!    handshake;
+//! 2. send a `ClientHello` with that public key as a plain frame;
+//! 3. read the server's `ServerHello`: its ephemeral key, its static key
+//!    encrypted under the handshake key, and the encrypted certificate chain;
+//! 4. hash the server's ephemeral key, mix the Diffie-Hellman of the two
+//!    ephemeral keys in, decrypt the static key, mix its Diffie-Hellman in,
+//!    decrypt and verify the certificate chain against that static key;
+//! 5. encrypt this client's static key, mix its Diffie-Hellman with the
+//!    server's ephemeral key in, encrypt the `ClientPayload`, and send both as
+//!    a `ClientFinish`;
+//! 6. finish: the transport keys come out of the salt.
+//!
+//! The client's static key is its Noise key from the [`crate::store::Device`];
+//! the `ClientPayload` is produced by the caller, because building one needs
+//! the Signal identity and a signed prekey, which the Signal phase of
+//! `docs/ROADMAP.md` brings.
+
+use crate::certificate::{self, CertDetails, CertError, SignatureVerifier};
+use crate::frame::{FrameError, FrameSocket, NoiseFrameSocket};
+use crate::noise::{self, NoiseError, NoiseHandshake, PROTOCOL_NAME, WA_CONN_HEADER};
+use crate::proto::{self, WireError};
+use crate::store::KeyPair;
+use crate::transport::Transport;
+use std::fmt;
+
+/// Why the handshake did not finish.
+pub enum HandshakeError {
+    /// A frame could not be sent or read.
+    Frame(FrameError),
+    /// A handshake message was not valid protobuf.
+    Proto(WireError),
+    /// The Noise layer refused: a bad tag, a small-order key.
+    Noise(NoiseError),
+    /// The server's certificate chain was refused.
+    Cert(CertError),
+    /// The transport ended before the server's answer.
+    Closed,
+    /// A handshake message lacks a part this flow needs.
+    MissingPart(&'static str),
+    /// A key or nonce is not the length the protocol fixes.
+    BadLength(&'static str, usize),
+}
+
+impl fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HandshakeError::Frame(error) => write!(f, "frame error: {error}"),
+            HandshakeError::Proto(error) => write!(f, "handshake protobuf error: {error}"),
+            HandshakeError::Noise(error) => write!(f, "noise error: {error}"),
+            HandshakeError::Cert(error) => write!(f, "certificate error: {error}"),
+            HandshakeError::Closed => f.write_str("the connection closed during the handshake"),
+            HandshakeError::MissingPart(what) => write!(f, "the server hello has no {what}"),
+            HandshakeError::BadLength(what, length) => write!(f, "the {what} is {length} bytes long"),
+        }
+    }
+}
+
+impl std::error::Error for HandshakeError {}
+
+impl From<FrameError> for HandshakeError {
+    fn from(error: FrameError) -> HandshakeError {
+        HandshakeError::Frame(error)
+    }
+}
+
+impl From<WireError> for HandshakeError {
+    fn from(error: WireError) -> HandshakeError {
+        HandshakeError::Proto(error)
+    }
+}
+
+impl From<NoiseError> for HandshakeError {
+    fn from(error: NoiseError) -> HandshakeError {
+        HandshakeError::Noise(error)
+    }
+}
+
+impl From<CertError> for HandshakeError {
+    fn from(error: CertError) -> HandshakeError {
+        HandshakeError::Cert(error)
+    }
+}
+
+fn copy32(bytes: &[u8], what: &'static str) -> Result<[u8; 32], HandshakeError> {
+    if bytes.len() != 32 {
+        return Err(HandshakeError::BadLength(what, bytes.len()));
+    }
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        out[i] = bytes[i];
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// Run the client's handshake over `frames` and give back the socket whose
+/// frames are encrypted with the keys it made.
+///
+/// - `noise_key` is this device's Noise static keypair;
+/// - `client_payload` is the encoded `ClientPayload` for this connection
+///   (registration or login);
+/// - `authority` is [`certificate::WA_CERT_PUB_KEY`] unless overridden;
+/// - `verifier` checks the two XEdDSA signatures of the certificate chain;
+///   [`certificate::RejectAll`] refuses everything;
+/// - `now` is Unix seconds, for the certificates' validity windows.
+pub fn client_handshake<T: Transport>(
+    mut frames: FrameSocket<T>,
+    noise_key: &KeyPair,
+    client_payload: &[u8],
+    authority: &[u8; 32],
+    verifier: &dyn SignatureVerifier,
+    now: u64,
+) -> Result<NoiseFrameSocket<T>, HandshakeError> {
+    let ephemeral = match noise::generate_keypair() {
+        Ok((secret, public)) => KeyPair { public, secret },
+        Err(error) => return Err(HandshakeError::Noise(error)),
+    };
+    let mut handshake = NoiseHandshake::start(PROTOCOL_NAME.as_bytes(), &WA_CONN_HEADER)?;
+    handshake.authenticate(&ephemeral.public);
+
+    // Step 1 and 2: hello with the ephemeral public key.
+    let hello = proto::encode_client_hello(&ephemeral.public);
+    frames.send_frame(&hello)?;
+
+    // Step 3: the server's answer.
+    let response = match frames.recv_frame()? {
+        Some(frame) => frame,
+        None => return Err(HandshakeError::Closed),
+    };
+    let message = proto::decode_handshake(&response)?;
+    let server_hello = match message.server_hello {
+        Some(hello) => hello,
+        None => return Err(HandshakeError::MissingPart("serverHello")),
+    };
+    let server_ephemeral = copy32(&server_hello.ephemeral, "server ephemeral key")?;
+    if server_hello.static_key.is_empty() {
+        return Err(HandshakeError::MissingPart("encrypted static key"));
+    }
+    if server_hello.payload.is_empty() {
+        return Err(HandshakeError::MissingPart("encrypted certificate"));
+    }
+
+    // Step 4: decrypt what the server sent and check it.
+    handshake.authenticate(&server_hello.ephemeral);
+    handshake.mix_shared_secret(&ephemeral.secret, &server_ephemeral)?;
+    let static_plain = handshake.decrypt(&server_hello.static_key)?;
+    let server_static = copy32(&static_plain, "server static key")?;
+    handshake.mix_shared_secret(&ephemeral.secret, &server_static)?;
+    let cert_plain = handshake.decrypt(&server_hello.payload)?;
+    let chain = certificate::parse_cert_chain(&cert_plain)?;
+    let _leaf: CertDetails = certificate::verify_cert_chain(&chain, &server_static, now, authority, verifier)?;
+
+    // Step 5: prove our static key and send the client payload.
+    let encrypted_static = handshake.encrypt(&noise_key.public)?;
+    handshake.mix_shared_secret(&noise_key.secret, &server_ephemeral)?;
+    let encrypted_payload = handshake.encrypt(client_payload)?;
+    let finish = proto::encode_client_finish(&encrypted_static, &encrypted_payload);
+    frames.send_frame(&finish)?;
+
+    // Step 6: the transport keys.
+    let cipher = handshake.finish()?;
+    Ok(NoiseFrameSocket::new(frames, cipher))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::certificate::{encode_certificate, encode_chain, encode_details, SignatureVerifier};
+    use crate::proto;
+    use crate::transport::Transport;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    /// One end of an in-memory pipe: messages sent go to the peer's queue and
+    /// receiving pops this end's queue. The tests use it to run a client and a
+    /// stand-in server in two threads.
+    struct Endpoint {
+        incoming: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        outgoing: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        closed: Arc<Mutex<bool>>,
+    }
+
+    impl Transport for Endpoint {
+        fn send_binary(&mut self, data: &[u8]) -> io::Result<()> {
+            match self.outgoing.lock() {
+                Ok(mut queue) => {
+                    queue.push_back(data.to_vec());
+                    Ok(())
+                }
+                Err(_) => Err(io::Error::new(io::ErrorKind::Other, "the pipe is poisoned")),
+            }
+        }
+
+        fn recv_binary(&mut self) -> io::Result<Option<Vec<u8>>> {
+            loop {
+                match self.incoming.lock() {
+                    Ok(mut queue) => {
+                        if let Some(message) = queue.pop_front() {
+                            return Ok(Some(message));
+                        }
+                    }
+                    Err(_) => return Err(io::Error::new(io::ErrorKind::Other, "the pipe is poisoned")),
+                }
+                // The other thread may be between two sends; wait briefly.
+                thread::sleep(Duration::from_millis(1));
+                let done = match self.closed.lock() {
+                    Ok(flag) => *flag,
+                    Err(_) => true,
+                };
+                if done {
+                    return Ok(None);
+                }
+            }
+        }
+
+        fn close(&mut self) -> io::Result<()> {
+            if let Ok(mut flag) = self.closed.lock() {
+                *flag = true;
+            }
+            Ok(())
+        }
+    }
+
+    fn pipe_pair() -> (Endpoint, Endpoint, Arc<Mutex<bool>>) {
+        let a_to_b: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let b_to_a: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let closed: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        (
+            Endpoint { incoming: b_to_a.clone(), outgoing: a_to_b.clone(), closed: closed.clone() },
+            Endpoint { incoming: a_to_b, outgoing: b_to_a, closed: closed.clone() },
+            closed,
+        )
+    }
+
+    /// Comptime-style helper for the tests.
+    fn range32(start: u8) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            out[i] = start + i as u8;
+            i += 1;
+        }
+        out
+    }
+
+    fn cert_chain(server_static: &[u8; 32]) -> Vec<u8> {
+        let inter_key = [0x99u8; 32];
+        let intermediate = encode_certificate(&encode_details(7, 0, &inter_key, 100, 1_000_000), &[0xAAu8; 64]);
+        let leaf = encode_certificate(&encode_details(9, 7, server_static, 100, 1_000_000), &[0xBBu8; 64]);
+        encode_chain(&leaf, &intermediate)
+    }
+
+    struct AcceptAll;
+
+    impl SignatureVerifier for AcceptAll {
+        fn verify(&self, _public_key: &[u8; 32], _message: &[u8], _signature: &[u8; 64]) -> bool {
+            true
+        }
+    }
+
+    /// A stand-in for WhatsApp's server: it plays the responder's half of the
+    /// XX handshake with fixed keys and a certificate chain made to match.
+    fn run_server(server_transport: Endpoint, server_static: KeyPair, server_ephemeral: KeyPair, expect_payload: Vec<u8>) -> Result<(), String> {
+        let mut frames = FrameSocket::with_header(server_transport, Vec::new());
+        let hello_frame = match frames.recv_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Err("the client sent nothing".to_string()),
+            Err(error) => return Err(format!("server could not read the hello: {error}")),
+        };
+        let hello = match proto::decode_handshake(&hello_frame) {
+            Ok(message) => message,
+            Err(error) => return Err(format!("server could not parse the hello: {error}")),
+        };
+        let client_hello = match hello.client_hello {
+            Some(value) => value,
+            None => return Err("the hello has no clientHello".to_string()),
+        };
+        if client_hello.ephemeral.len() != 32 {
+            return Err("the client ephemeral key is not 32 bytes".to_string());
+        }
+        let mut client_ephemeral = [0u8; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            client_ephemeral[i] = client_hello.ephemeral[i];
+            i += 1;
+        }
+
+        let mut handshake = match NoiseHandshake::start(PROTOCOL_NAME.as_bytes(), &WA_CONN_HEADER) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server noise start: {error}")),
+        };
+        handshake.authenticate(&client_hello.ephemeral);
+        handshake.authenticate(&server_ephemeral.public);
+        if let Err(error) = handshake.mix_shared_secret(&server_ephemeral.secret, &client_ephemeral) {
+            return Err(format!("server ee: {error}"));
+        }
+        let static_ct = match handshake.encrypt(&server_static.public) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server encrypts its static key: {error}")),
+        };
+        if let Err(error) = handshake.mix_shared_secret(&server_static.secret, &client_ephemeral) {
+            return Err(format!("server es: {error}"));
+        }
+        let cert_ct = match handshake.encrypt(&cert_chain(&server_static.public)) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server encrypts its certificate: {error}")),
+        };
+        let reply = proto::encode_server_hello(&server_ephemeral.public, &static_ct, &cert_ct);
+        if let Err(error) = frames.send_frame(&reply) {
+            return Err(format!("server could not send its hello: {error}"));
+        }
+
+        let finish_frame = match frames.recv_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Err("the client sent no finish".to_string()),
+            Err(error) => return Err(format!("server could not read the finish: {error}")),
+        };
+        let finish_message = match proto::decode_handshake(&finish_frame) {
+            Ok(message) => message,
+            Err(error) => return Err(format!("server could not parse the finish: {error}")),
+        };
+        let finish = match finish_message.client_finish {
+            Some(value) => value,
+            None => return Err("the finish has no clientFinish".to_string()),
+        };
+        let client_static_plain = match handshake.decrypt(&finish.static_key) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server could not decrypt the client static key: {error}")),
+        };
+        if client_static_plain.len() != 32 {
+            return Err("the client static key is not 32 bytes".to_string());
+        }
+        let mut client_static = [0u8; 32];
+        let mut j = 0usize;
+        while j < 32 {
+            client_static[j] = client_static_plain[j];
+            j += 1;
+        }
+        if let Err(error) = handshake.mix_shared_secret(&server_ephemeral.secret, &client_static) {
+            return Err(format!("server se: {error}"));
+        }
+        let payload = match handshake.decrypt(&finish.payload) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server could not decrypt the client payload: {error}")),
+        };
+        if payload != expect_payload {
+            return Err("the client payload came out different".to_string());
+        }
+        let pair = match handshake.finish_pair() {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server finish: {error}")),
+        };
+        let server_cipher = pair.1;
+        let mut socket = NoiseFrameSocket::new(frames, server_cipher);
+        match socket.recv() {
+            Ok(Some(message)) => {
+                if message != b"ping".to_vec() {
+                    return Err("the encrypted ping came out different".to_string());
+                }
+            }
+            Ok(None) => return Err("the client closed before its ping".to_string()),
+            Err(error) => return Err(format!("server could not read the encrypted ping: {error}")),
+        }
+        match socket.send(b"pong") {
+            Ok(()) => Ok(()),
+            Err(error) => Err(format!("server could not send pong: {error}")),
+        }
+    }
+
+    #[test]
+    fn a_whole_handshake_ends_in_a_working_encrypted_channel() {
+        let (client_end, server_end, _closed) = pipe_pair();
+        let server_static = KeyPair::from_secret(&range32(0x51));
+        let server_ephemeral = KeyPair::from_secret(&range32(0x71));
+        let device_noise = KeyPair::from_secret(&range32(0x11));
+        let payload = b"a client payload".to_vec();
+
+        let handle = thread::spawn(move || run_server(server_end, server_static, server_ephemeral, payload.clone()));
+
+        let frames = FrameSocket::with_header(client_end, Vec::new());
+        let mut socket = match client_handshake(frames, &device_noise, b"a client payload", &certificate::WA_CERT_PUB_KEY, &AcceptAll, 500) {
+            Ok(socket) => socket,
+            Err(error) => panic!("the client handshake failed: {error}"),
+        };
+
+        assert!(socket.send(b"ping").is_ok());
+        match socket.recv() {
+            Ok(Some(message)) => assert_eq!(message, b"pong".to_vec()),
+            Ok(None) => panic!("the server closed before pong"),
+            Err(error) => panic!("could not read pong: {error}"),
+        }
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("the server thread failed: {error}"),
+            Err(_) => panic!("the server thread panicked"),
+        }
+    }
+
+    #[test]
+    fn a_rejecting_verifier_makes_the_handshake_fail() {
+        let (client_end, server_end, closed) = pipe_pair();
+        let server_static = KeyPair::from_secret(&range32(0x51));
+        let server_ephemeral = KeyPair::from_secret(&range32(0x71));
+        let device_noise = KeyPair::from_secret(&range32(0x11));
+        let handle = thread::spawn(move || run_server(server_end, server_static, server_ephemeral, b"payload".to_vec()));
+
+        let frames = FrameSocket::with_header(client_end, Vec::new());
+        let result = client_handshake(frames, &device_noise, b"payload", &certificate::WA_CERT_PUB_KEY, &certificate::RejectAll, 500);
+        match result {
+            Err(HandshakeError::Cert(CertError::BadSignature("intermediate"))) => {}
+            Err(other) => panic!("expected a certificate refusal, got: {other}"),
+            Ok(_) => panic!("a rejecting verifier let the handshake through"),
+        }
+        // The stand-in server is still waiting for the client finish; mark the
+        // pipe closed so its thread ends instead of waiting for a message that
+        // will never come.
+        if let Ok(mut flag) = closed.lock() {
+            *flag = true;
+        }
+        let _ = handle.join();
+    }
+}

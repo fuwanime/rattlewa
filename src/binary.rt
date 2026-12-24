@@ -1,0 +1,1140 @@
+//! WhatsApp's binary XML ("WABinary") encoding.
+//!
+//! WhatsApp speaks a compact binary form of XML. A [`Node`] is an element: a tag,
+//! a list of attributes and optional content, which is either bytes or a list of
+//! child nodes. [`encode`] turns a node into bytes and [`decode`] reads them
+//! back. Frames on the wire (the ones a [`crate::frame::FrameSocket`] carries)
+//! hold one encoded node after the handshake.
+//!
+//! The format and the token tables are WhatsApp's; this is a port of whatsmeow's
+//! `binary` package (MPL-2.0). Differences from the Go code, all deliberate:
+//!
+//! - attributes keep their order (`Vec` of pairs, not a `HashMap`), so encoding
+//!   the same node gives the same bytes every time;
+//! - a bad JID, a length that does not fit or a token that is not valid is an
+//!   error value, never a panic;
+//! - text that is not UTF-8 is refused, where the Go decoder passes the bytes on;
+//! - nesting is limited by [`MAX_DEPTH`], so a hostile list cannot exhaust the
+//!   stack.
+//!
+//! ```
+//! use rattlewa::binary::{self, AttrValue, Content, Node};
+//!
+//! let node = Node::new("iq")
+//!     .attr("id", "1")
+//!     .attr_child(Node::new("ping"));
+//! let bytes = binary::encode(&node).unwrap();
+//! assert_eq!(binary::decode(&bytes).unwrap(), node);
+//! ```
+//!
+//! The contract is round-trip for every node this module can build. The tests
+//! below check known bytes from whatsmeow's own encoder as well.
+
+use crate::jid::{
+    Jid, DEFAULT_USER_SERVER, HIDDEN_USER_SERVER, HOSTED_LID_SERVER, HOSTED_SERVER, INTEROP_SERVER,
+    MESSENGER_SERVER,
+};
+use crate::tokens;
+use compress::zlib;
+use std::fmt;
+
+/// The most bytes an uncompressed payload may grow to when a frame is
+/// decompressed by [`unpack`].
+pub const DEFAULT_MAX_UNPACKED: usize = 64 * 1024 * 1024;
+
+/// An empty list, and the tag byte WhatsApp uses for one.
+pub const LIST_EMPTY: u8 = 0;
+/// A list whose length is the next byte.
+pub const LIST_8: u8 = 248;
+/// A list whose length is the next two bytes, big-endian.
+pub const LIST_16: u8 = 249;
+/// First of the four double-byte token dictionaries.
+pub const DICTIONARY_0: u8 = 236;
+/// Last of the four double-byte token dictionaries.
+pub const DICTIONARY_3: u8 = 239;
+/// A JID pair: a user and a server as two packed values.
+pub const JID_PAIR: u8 = 250;
+/// A Messenger JID: user, device and the server `msgr`.
+pub const FB_JID: u8 = 246;
+/// An interoperability JID: user, device, integrator and the server `interop`.
+pub const INTEROP_JID: u8 = 245;
+/// An AD JID: agent, device and user.
+pub const AD_JID: u8 = 247;
+/// A hex string packed two characters to a byte.
+pub const HEX_8: u8 = 251;
+/// Bytes whose length is the next byte.
+pub const BINARY_8: u8 = 252;
+/// Bytes whose length is the next 20 bits.
+pub const BINARY_20: u8 = 253;
+/// Bytes whose length is the next four bytes, big-endian.
+pub const BINARY_32: u8 = 254;
+/// A nibble string packed two characters to a byte.
+pub const NIBBLE_8: u8 = 255;
+
+/// The longest string that is packed as nibbles or hex.
+pub const PACKED_MAX: usize = 127;
+/// The deepest list nesting [`decode`] accepts.
+pub const MAX_DEPTH: usize = 64;
+
+/// What a node holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Content {
+    /// Nothing: the node ends after its attributes.
+    None,
+    /// Opaque bytes, such as the encoded protobuf inside `<message>`.
+    Bytes(Vec<u8>),
+    /// Child nodes.
+    Nodes(Vec<Node>),
+}
+
+/// What an attribute holds. WhatsApp's binary form distinguishes these: a JID
+/// attribute is written as a JID, not as its text, and the two take different
+/// bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttrValue {
+    /// Text (a string token, a packed string or raw bytes).
+    Text(String),
+    /// A JID, written with `JID_PAIR`, `AD_JID` and friends.
+    Jid(Jid),
+    /// A number, written as its decimal text.
+    Int(i64),
+    /// A boolean, written as `true` or `false`.
+    Bool(bool),
+}
+
+impl AttrValue {
+    /// The attribute as text, whatever it holds: a JID in its short form, a
+    /// number in decimal, `true` or `false`.
+    pub fn to_text(&self) -> String {
+        match self {
+            AttrValue::Text(text) => text.clone(),
+            AttrValue::Jid(jid) => jid.as_string(),
+            AttrValue::Int(value) => format!("{value}"),
+            AttrValue::Bool(value) => if *value { "true".to_string() } else { "false".to_string() },
+        }
+    }
+}
+
+/// An element of WhatsApp's binary XML.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    /// The tag, such as `message` or `iq`.
+    pub tag: String,
+    /// Attributes in the order they were added or read. An empty text value is
+    /// not written, as in whatsmeow.
+    pub attrs: Vec<(String, AttrValue)>,
+    /// The content.
+    pub content: Content,
+}
+
+impl Node {
+    /// A node with a tag and no attributes or content.
+    pub fn new(tag: &str) -> Node {
+        Node { tag: tag.to_string(), attrs: Vec::new(), content: Content::None }
+    }
+
+    /// The same node with a text attribute added (or replacing the old value).
+    pub fn attr(mut self, key: &str, value: &str) -> Node {
+        self.set_attr(key, AttrValue::Text(value.to_string()));
+        self
+    }
+
+    /// The same node with a JID attribute.
+    pub fn attr_jid(mut self, key: &str, value: &Jid) -> Node {
+        self.set_attr(key, AttrValue::Jid(value.clone()));
+        self
+    }
+
+    /// The same node with a number attribute.
+    pub fn attr_int(mut self, key: &str, value: i64) -> Node {
+        self.set_attr(key, AttrValue::Int(value));
+        self
+    }
+
+    /// The same node with a boolean attribute.
+    pub fn attr_bool(mut self, key: &str, value: bool) -> Node {
+        self.set_attr(key, AttrValue::Bool(value));
+        self
+    }
+
+    /// The same node with bytes as its content.
+    pub fn bytes(mut self, value: Vec<u8>) -> Node {
+        self.content = Content::Bytes(value);
+        self
+    }
+
+    /// The same node with child nodes. An empty list is no content at all, as
+    /// in whatsmeow (`Content: []Node{}` is written as nil).
+    pub fn children(mut self, value: Vec<Node>) -> Node {
+        if value.is_empty() {
+            self.content = Content::None;
+        } else {
+            self.content = Content::Nodes(value);
+        }
+        self
+    }
+
+    /// The same node with one more child node.
+    pub fn attr_child(mut self, child: Node) -> Node {
+        match &mut self.content {
+            Content::Nodes(list) => list.push(child),
+            _ => self.content = Content::Nodes(vec![child]),
+        }
+        self
+    }
+
+    /// Add or replace an attribute.
+    pub fn set_attr(&mut self, key: &str, value: AttrValue) {
+        let mut i = 0usize;
+        while i < self.attrs.len() {
+            if self.attrs[i].0 == key {
+                self.attrs[i].1 = value;
+                return;
+            }
+            i += 1;
+        }
+        self.attrs.push((key.to_string(), value));
+    }
+
+    /// The raw value of an attribute.
+    pub fn attr_value(&self, key: &str) -> Option<&AttrValue> {
+        for (name, value) in &self.attrs {
+            if name == key {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// The value of an attribute as text.
+    pub fn attr_text(&self, key: &str) -> Option<String> {
+        match self.attr_value(key) {
+            Some(value) => Some(value.to_text()),
+            None => None,
+        }
+    }
+
+    /// The value of an attribute as a JID: a JID attribute as it was read, or
+    /// the text of any other attribute parsed. `None` if it is missing or not a
+    /// JID.
+    pub fn attr_jid(&self, key: &str) -> Option<Jid> {
+        match self.attr_value(key) {
+            Some(AttrValue::Jid(jid)) => Some(jid.clone()),
+            Some(other) => Jid::parse(&other.to_text()).ok(),
+            None => None,
+        }
+    }
+
+    /// The child nodes, or an empty slice if the content is not child nodes.
+    pub fn children_list(&self) -> &[Node] {
+        match &self.content {
+            Content::Nodes(list) => list.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// The first child with this tag.
+    pub fn child(&self, tag: &str) -> Option<&Node> {
+        for child in self.children_list() {
+            if child.tag == tag {
+                return Some(child);
+            }
+        }
+        None
+    }
+
+    /// Every child with this tag, in order, cloned.
+    pub fn children_by_tag(&self, tag: &str) -> Vec<Node> {
+        let mut found = Vec::new();
+        for child in self.children_list() {
+            if child.tag == tag {
+                found.push(child.clone());
+            }
+        }
+        found
+    }
+
+    /// Walk down a path of tags: the first child with `tags[0]`, then its first
+    /// child with `tags[1]`, and so on.
+    pub fn child_path(&self, tags: &[&str]) -> Option<&Node> {
+        let mut current: &Node = self;
+        for tag in tags {
+            match current.child(tag) {
+                Some(child) => current = child,
+                None => return None,
+            }
+        }
+        Some(current)
+    }
+
+    /// The content as bytes, if it is bytes.
+    pub fn content_bytes(&self) -> Option<&[u8]> {
+        match &self.content {
+            Content::Bytes(bytes) => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// The content as text, if it is bytes that are valid UTF-8.
+    pub fn content_text(&self) -> Option<String> {
+        match self.content_bytes() {
+            Some(bytes) => match String::from_utf8(bytes.to_vec()) {
+                Ok(text) => Some(text),
+                Err(_) => None,
+            },
+            None => None,
+        }
+    }
+}
+
+/// Why a node could not be encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeError {
+    /// A length or a list size does not fit the field that holds it.
+    TooLarge,
+    /// An AD JID has a device number above 255, which its one-byte field
+    /// cannot hold.
+    DeviceTooLarge,
+    /// A packed string had a character its alphabet does not have. Validation
+    /// runs first, so this is a fault of this module and not of the caller.
+    BadPackedChar,
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            EncodeError::TooLarge => "a length in the node does not fit its field",
+            EncodeError::DeviceTooLarge => "an AD JID has a device above 255",
+            EncodeError::BadPackedChar => "a packed string has a character outside its alphabet",
+        })
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+/// Why bytes could not be read as a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The bytes end inside a value.
+    UnexpectedEnd,
+    /// A tag byte is not a token, a dictionary or a value kind.
+    UnknownToken(u8),
+    /// A list does not start with one of the list tags.
+    InvalidListSize(u8),
+    /// A node has no tag, or its tag is not text.
+    InvalidNode,
+    /// A node's content is neither bytes nor child nodes.
+    InvalidContent,
+    /// An attribute key is not text.
+    InvalidAttrKey,
+    /// A text value is not valid UTF-8.
+    BadUtf8,
+    /// A JID's server is not the one its encoding promises (`msgr`, `interop`),
+    /// or its user is missing.
+    BadJid(&'static str),
+    /// Lists are nested deeper than [`MAX_DEPTH`].
+    TooDeep,
+    /// Bytes are left after the node.
+    TrailingBytes(usize),
+    /// A compressed payload could not be decompressed, or grows past the limit.
+    Compression,
+    /// There is no payload at all, not even its first flag byte.
+    Empty,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::UnexpectedEnd => f.write_str("the bytes end inside a value"),
+            DecodeError::UnknownToken(token) => write!(f, "unknown token {token}"),
+            DecodeError::InvalidListSize(tag) => write!(f, "a list starts with tag {tag}, not a list tag"),
+            DecodeError::InvalidNode => f.write_str("a node has no tag, or its tag is not text"),
+            DecodeError::InvalidContent => f.write_str("a node's content is neither bytes nor child nodes"),
+            DecodeError::InvalidAttrKey => f.write_str("an attribute key is not text"),
+            DecodeError::BadUtf8 => f.write_str("a text value is not valid UTF-8"),
+            DecodeError::BadJid(what) => write!(f, "a JID is invalid: {what}"),
+            DecodeError::TooDeep => f.write_str("the lists are nested too deeply"),
+            DecodeError::TrailingBytes(count) => write!(f, "{count} bytes are left after the node"),
+            DecodeError::Compression => f.write_str("a compressed payload is not a valid zlib stream, or is too large"),
+            DecodeError::Empty => f.write_str("there is no payload"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Encode a node the way WhatsApp does, with the leading flag byte that says
+/// the payload is not compressed (whatsmeow's `Marshal`).
+pub fn encode(node: &Node) -> Result<Vec<u8>, EncodeError> {
+    let mut encoder = Encoder::new();
+    encoder.write_node(node, 0)?;
+    Ok(encoder.into_bytes())
+}
+
+/// Take the leading flag byte off a payload, decompressing it when the byte
+/// says it is zlib-compressed (bit 1 of the byte, as whatsmeow's `Unpack`).
+///
+/// `max` bounds the decompressed size, so a small frame cannot become a large
+/// allocation.
+pub fn unpack(payload: &[u8], max: usize) -> Result<Vec<u8>, DecodeError> {
+    if payload.is_empty() {
+        return Err(DecodeError::Empty);
+    }
+    let flag = payload[0];
+    let body = &payload[1..];
+    if flag & 2 != 0 {
+        match zlib::unzlib(body, max) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => Err(DecodeError::Compression),
+        }
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+/// Read a node from a payload as [`encode`] writes it, or from the payload of
+/// a decrypted frame: [`unpack`] first, then the node. The whole payload must
+/// be that one node.
+pub fn decode(payload: &[u8]) -> Result<Node, DecodeError> {
+    let bytes = unpack(payload, DEFAULT_MAX_UNPACKED)?;
+    decode_node(&bytes)
+}
+
+/// Read a node from bytes that have already been unpacked.
+pub fn decode_node(bytes: &[u8]) -> Result<Node, DecodeError> {
+    let mut decoder = Decoder { data: bytes, index: 0, depth: 0 };
+    let node = decoder.read_node()?;
+    if decoder.index != bytes.len() {
+        return Err(DecodeError::TrailingBytes(bytes.len() - decoder.index));
+    }
+    Ok(node)
+}
+
+// ---------------------------------------------------------------------------
+// Encoder
+// ---------------------------------------------------------------------------
+
+/// The encoder. One buffer, appended to in the order the bytes go on the wire.
+pub struct Encoder {
+    data: Vec<u8>,
+}
+
+impl Encoder {
+    /// A new encoder whose buffer holds the leading zero byte.
+    pub fn new() -> Encoder {
+        Encoder { data: vec![0] }
+    }
+
+    /// The bytes written so far.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.data
+    }
+
+    fn push_byte(&mut self, value: u8) {
+        self.data.push(value);
+    }
+
+    fn push_bytes(&mut self, values: &[u8]) {
+        self.data.extend_from_slice(values);
+    }
+
+    fn push_int_n(&mut self, value: u32, n: usize) {
+        let mut i = 0usize;
+        while i < n {
+            let shift = (n - i - 1) * 8;
+            self.push_byte(((value >> shift) & 0xFF) as u8);
+            i += 1;
+        }
+    }
+
+    fn push_int_20(&mut self, value: u32) {
+        self.push_byte(((value >> 16) & 0x0F) as u8);
+        self.push_byte(((value >> 8) & 0xFF) as u8);
+        self.push_byte((value & 0xFF) as u8);
+    }
+
+    fn write_byte_length(&mut self, length: usize) -> Result<(), EncodeError> {
+        if length < 256 {
+            self.push_byte(BINARY_8);
+            self.push_byte(length as u8);
+        } else if length < (1 << 20) {
+            self.push_byte(BINARY_20);
+            self.push_int_20(length as u32);
+        } else if length < 0x8000_0000 {
+            self.push_byte(BINARY_32);
+            self.push_int_n(length as u32, 4);
+        } else {
+            return Err(EncodeError::TooLarge);
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, value: &[u8]) -> Result<(), EncodeError> {
+        self.write_byte_length(value.len())?;
+        self.push_bytes(value);
+        Ok(())
+    }
+
+    fn write_raw_string(&mut self, value: &str) -> Result<(), EncodeError> {
+        self.write_byte_length(value.len())?;
+        self.push_bytes(value.as_bytes());
+        Ok(())
+    }
+
+    fn write_list_start(&mut self, size: usize) -> Result<(), EncodeError> {
+        if size == 0 {
+            self.push_byte(LIST_EMPTY);
+        } else if size < 256 {
+            self.push_byte(LIST_8);
+            self.push_byte(size as u8);
+        } else if size < 65536 {
+            self.push_byte(LIST_16);
+            self.push_int_n(size as u32, 2);
+        } else {
+            return Err(EncodeError::TooLarge);
+        }
+        Ok(())
+    }
+
+    fn write_string(&mut self, value: &str) -> Result<(), EncodeError> {
+        if let Some(index) = tokens::single_index(value) {
+            self.push_byte(index);
+            return Ok(());
+        }
+        if let Some((dict, index)) = tokens::double_index(value) {
+            self.push_byte(DICTIONARY_0 + dict);
+            self.push_byte(index);
+            return Ok(());
+        }
+        if validate_nibble(value) {
+            self.write_packed(value, NIBBLE_8)?;
+            return Ok(());
+        }
+        if validate_hex(value) {
+            self.write_packed(value, HEX_8)?;
+            return Ok(());
+        }
+        self.write_raw_string(value)
+    }
+
+    fn write_packed(&mut self, value: &str, kind: u8) -> Result<(), EncodeError> {
+        if value.len() > PACKED_MAX {
+            return Err(EncodeError::TooLarge);
+        }
+        self.push_byte(kind);
+        let mut length = ((value.len() + 1) / 2) as u8;
+        if value.len() % 2 != 0 {
+            length |= 128;
+        }
+        self.push_byte(length);
+        let bytes = value.as_bytes();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            let high = pack_char(kind, bytes[i])?;
+            let low = pack_char(kind, bytes[i + 1])?;
+            self.push_byte((high << 4) | low);
+            i += 2;
+        }
+        if i < bytes.len() {
+            let high = pack_char(kind, bytes[i])?;
+            let low = pack_char(kind, 0)?;
+            self.push_byte((high << 4) | low);
+        }
+        Ok(())
+    }
+
+    fn write_jid(&mut self, jid: &Jid) -> Result<(), EncodeError> {
+        let ad_server = (jid.server == DEFAULT_USER_SERVER || jid.server == HIDDEN_USER_SERVER) && jid.device > 0
+            || jid.server == HOSTED_SERVER
+            || jid.server == HOSTED_LID_SERVER;
+        if ad_server {
+            if jid.device > 255 {
+                return Err(EncodeError::DeviceTooLarge);
+            }
+            self.push_byte(AD_JID);
+            self.push_byte(jid.actual_agent());
+            self.push_byte(jid.device as u8);
+            self.write_string(&jid.user)
+        } else if jid.server == MESSENGER_SERVER {
+            self.push_byte(FB_JID);
+            self.write_string(&jid.user)?;
+            self.push_int_n(jid.device as u32, 2);
+            self.write_string(&jid.server)
+        } else if jid.server == INTEROP_SERVER {
+            self.push_byte(INTEROP_JID);
+            self.write_string(&jid.user)?;
+            self.push_int_n(jid.device as u32, 2);
+            self.push_int_n(jid.integrator as u32, 2);
+            self.write_string(&jid.server)
+        } else {
+            self.push_byte(JID_PAIR);
+            if jid.user.is_empty() {
+                self.push_byte(LIST_EMPTY);
+            } else {
+                self.write_string(&jid.user)?;
+            }
+            self.write_string(&jid.server)
+        }
+    }
+
+    fn write_value(&mut self, value: &AttrValue) -> Result<(), EncodeError> {
+        match value {
+            AttrValue::Text(text) => self.write_string(text),
+            AttrValue::Jid(jid) => self.write_jid(jid),
+            AttrValue::Int(number) => self.write_string(&format!("{number}")),
+            AttrValue::Bool(flag) => self.write_string(if *flag { "true" } else { "false" }),
+        }
+    }
+
+    /// Write one node. `depth` counts from 0 and is only checked against
+    /// [`MAX_DEPTH`] so that an encoder and a decoder agree on what fits.
+    pub fn write_node(&mut self, node: &Node, depth: usize) -> Result<(), EncodeError> {
+        if depth > MAX_DEPTH {
+            return Err(EncodeError::TooLarge);
+        }
+        if node.tag == "0" {
+            self.push_byte(LIST_8);
+            self.push_byte(LIST_EMPTY);
+            return Ok(());
+        }
+        let mut count = 0usize;
+        for (_, value) in &node.attrs {
+            if is_written(value) {
+                count += 1;
+            }
+        }
+        let has_content = match &node.content {
+            Content::None => 0usize,
+            _ => 1usize,
+        };
+        self.write_list_start(2 * count + 1 + has_content)?;
+        self.write_string(&node.tag)?;
+        for (key, value) in &node.attrs {
+            if !is_written(value) {
+                continue;
+            }
+            self.write_string(key)?;
+            self.write_value(value)?;
+        }
+        match &node.content {
+            Content::None => Ok(()),
+            Content::Bytes(bytes) => self.write_bytes(bytes),
+            Content::Nodes(children) => {
+                self.write_list_start(children.len())?;
+                for child in children {
+                    self.write_node(child, depth + 1)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Default for Encoder {
+    fn default() -> Encoder {
+        Encoder::new()
+    }
+}
+
+/// An empty text attribute is not written, as in whatsmeow.
+fn is_written(value: &AttrValue) -> bool {
+    match value {
+        AttrValue::Text(text) => !text.is_empty(),
+        _ => true,
+    }
+}
+
+/// Whether every character is one that a nibble can hold: digits, `-`, `.`.
+fn validate_nibble(value: &str) -> bool {
+    if value.len() > PACKED_MAX {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let ok = (b >= b'0' && b <= b'9') || b == b'-' || b == b'.';
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether every character is one that hex can hold: digits and `A` to `F`.
+fn validate_hex(value: &str) -> bool {
+    if value.len() > PACKED_MAX {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let ok = (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'F');
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn pack_char(kind: u8, value: u8) -> Result<u8, EncodeError> {
+    if kind == NIBBLE_8 {
+        match value {
+            b'-' => Ok(10),
+            b'.' => Ok(11),
+            0 => Ok(15),
+            b'0'..=b'9' => Ok(value - b'0'),
+            _ => Err(EncodeError::BadPackedChar),
+        }
+    } else if kind == HEX_8 {
+        match value {
+            b'0'..=b'9' => Ok(value - b'0'),
+            b'A'..=b'F' => Ok(10 + value - b'A'),
+            0 => Ok(15),
+            _ => Err(EncodeError::BadPackedChar),
+        }
+    } else {
+        Err(EncodeError::BadPackedChar)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+// ---------------------------------------------------------------------------
+
+/// One value read from the stream, before the caller says what it expected.
+enum Value {
+    None,
+    Text(String),
+    Jid(Jid),
+    Bytes(Vec<u8>),
+    Nodes(Vec<Node>),
+}
+
+/// The decoder over a borrowed slice. `index` is the next byte to read; `depth`
+/// is how many lists deep the current node is.
+struct Decoder<'a> {
+    data: &'a [u8],
+    index: usize,
+    depth: usize,
+}
+
+impl<'a> Decoder<'a> {
+    fn remaining(&self) -> usize {
+        self.data.len() - self.index
+    }
+
+    fn read_byte(&mut self) -> Result<u8, DecodeError> {
+        if self.index >= self.data.len() {
+            return Err(DecodeError::UnexpectedEnd);
+        }
+        let byte = self.data[self.index];
+        self.index += 1;
+        Ok(byte)
+    }
+
+    fn read_int_n(&mut self, n: usize) -> Result<u32, DecodeError> {
+        if self.remaining() < n {
+            return Err(DecodeError::UnexpectedEnd);
+        }
+        let mut value: u32 = 0;
+        let mut i = 0usize;
+        while i < n {
+            value = (value << 8) | self.data[self.index + i] as u32;
+            i += 1;
+        }
+        self.index += n;
+        Ok(value)
+    }
+
+    fn read_int_20(&mut self) -> Result<u32, DecodeError> {
+        if self.remaining() < 3 {
+            return Err(DecodeError::UnexpectedEnd);
+        }
+        let value = ((self.data[self.index] as u32 & 0x0F) << 16)
+            | ((self.data[self.index + 1] as u32) << 8)
+            | self.data[self.index + 2] as u32;
+        self.index += 3;
+        Ok(value)
+    }
+
+    fn read_bytes(&mut self, length: usize) -> Result<Vec<u8>, DecodeError> {
+        if self.remaining() < length {
+            return Err(DecodeError::UnexpectedEnd);
+        }
+        let value = self.data[self.index..self.index + length].to_vec();
+        self.index += length;
+        Ok(value)
+    }
+
+    fn read_list_size(&mut self, tag: u8) -> Result<usize, DecodeError> {
+        match tag {
+            LIST_EMPTY => Ok(0),
+            LIST_8 => Ok(self.read_byte()? as usize),
+            LIST_16 => Ok(self.read_int_n(2)? as usize),
+            other => Err(DecodeError::InvalidListSize(other)),
+        }
+    }
+
+    fn read_packed(&mut self, tag: u8) -> Result<String, DecodeError> {
+        let start = self.read_byte()?;
+        let count = (start & 127) as usize;
+        let mut out: Vec<u8> = Vec::new();
+        let mut i = 0usize;
+        while i < count {
+            let byte = self.read_byte()?;
+            let high = unpack_char(tag, byte >> 4)?;
+            let low = unpack_char(tag, byte & 0x0F)?;
+            out.push(high);
+            out.push(low);
+            i += 1;
+        }
+        if start >> 7 != 0 {
+            if out.is_empty() {
+                return Err(DecodeError::BadUtf8);
+            }
+            out.pop();
+        }
+        String::from_utf8(out).map_err(|_| DecodeError::BadUtf8)
+    }
+
+    /// Read one value. `as_text` is what the caller expects: when it is set,
+    /// bytes become text (and must be UTF-8) and a list is refused later by the
+    /// caller that wanted text.
+    fn read_value(&mut self, as_text: bool) -> Result<Value, DecodeError> {
+        let tag = self.read_byte()?;
+        match tag {
+            LIST_EMPTY => Ok(Value::None),
+            LIST_8 | LIST_16 => {
+                self.depth += 1;
+                if self.depth > MAX_DEPTH {
+                    return Err(DecodeError::TooDeep);
+                }
+                let size = self.read_list_size(tag)?;
+                let mut nodes = Vec::new();
+                let mut i = 0usize;
+                while i < size {
+                    nodes.push(self.read_node()?);
+                    i += 1;
+                }
+                self.depth -= 1;
+                Ok(Value::Nodes(nodes))
+            }
+            BINARY_8 => {
+                let length = self.read_byte()? as usize;
+                self.read_binary(length, as_text)
+            }
+            BINARY_20 => {
+                let length = self.read_int_20()? as usize;
+                self.read_binary(length, as_text)
+            }
+            BINARY_32 => {
+                let length = self.read_int_n(4)? as usize;
+                self.read_binary(length, as_text)
+            }
+            // The four double-byte dictionary tags, 236 to 239.
+            DICTIONARY_0..=DICTIONARY_3 => {
+                let index = self.read_byte()?;
+                match tokens::double(tag - DICTIONARY_0, index) {
+                    Some(text) => Ok(Value::Text(text.to_string())),
+                    None => Err(DecodeError::UnknownToken(tag)),
+                }
+            }
+            FB_JID => self.read_fb_jid(),
+            INTEROP_JID => self.read_interop_jid(),
+            JID_PAIR => self.read_jid_pair(),
+            AD_JID => self.read_ad_jid(),
+            NIBBLE_8 | HEX_8 => Ok(Value::Text(self.read_packed(tag)?)),
+            other => match tokens::single(other) {
+                Some(text) => Ok(Value::Text(text.to_string())),
+                None => Err(DecodeError::UnknownToken(other)),
+            },
+        }
+    }
+
+    fn read_binary(&mut self, length: usize, as_text: bool) -> Result<Value, DecodeError> {
+        let bytes = self.read_bytes(length)?;
+        if as_text {
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(Value::Text(text)),
+                Err(_) => Err(DecodeError::BadUtf8),
+            }
+        } else {
+            Ok(Value::Bytes(bytes))
+        }
+    }
+
+    fn read_jid_pair(&mut self) -> Result<Value, DecodeError> {
+        let user = self.read_value(true)?;
+        let server = self.read_value(true)?;
+        let server_text = match server {
+            Value::Text(text) => text,
+            _ => return Err(DecodeError::BadJid("a JID pair has no server")),
+        };
+        let user_text = match user {
+            Value::None => String::new(),
+            Value::Text(text) => text,
+            _ => return Err(DecodeError::BadJid("a JID pair has a user that is not text")),
+        };
+        Ok(Value::Jid(Jid::new(&user_text, &server_text)))
+    }
+
+    fn read_ad_jid(&mut self) -> Result<Value, DecodeError> {
+        let agent = self.read_byte()?;
+        let device = self.read_byte()?;
+        let user = self.read_value(true)?;
+        let user_text = match user {
+            Value::Text(text) => text,
+            _ => return Err(DecodeError::BadJid("an AD JID has a user that is not text")),
+        };
+        Ok(Value::Jid(Jid::new_ad(&user_text, agent, device as u16)))
+    }
+
+    fn read_fb_jid(&mut self) -> Result<Value, DecodeError> {
+        let user = self.read_value(true)?;
+        let device = self.read_int_n(2)?;
+        let server = self.read_value(true)?;
+        let user_text = match user {
+            Value::Text(text) => text,
+            _ => return Err(DecodeError::BadJid("a Messenger JID has a user that is not text")),
+        };
+        match server {
+            Value::Text(text) => {
+                if text != MESSENGER_SERVER {
+                    return Err(DecodeError::BadJid("a Messenger JID's server is not msgr"));
+                }
+            }
+            _ => return Err(DecodeError::BadJid("a Messenger JID has no server")),
+        }
+        Ok(Value::Jid(Jid { user: user_text, raw_agent: 0, device: device as u16, integrator: 0, server: MESSENGER_SERVER.to_string() }))
+    }
+
+    fn read_interop_jid(&mut self) -> Result<Value, DecodeError> {
+        let user = self.read_value(true)?;
+        let device = self.read_int_n(2)?;
+        let integrator = self.read_int_n(2)?;
+        let server = self.read_value(true)?;
+        let user_text = match user {
+            Value::Text(text) => text,
+            _ => return Err(DecodeError::BadJid("an interop JID has a user that is not text")),
+        };
+        match server {
+            Value::Text(text) => {
+                if text != INTEROP_SERVER {
+                    return Err(DecodeError::BadJid("an interop JID's server is not interop"));
+                }
+            }
+            _ => return Err(DecodeError::BadJid("an interop JID has no server")),
+        }
+        Ok(Value::Jid(Jid {
+            user: user_text,
+            raw_agent: 0,
+            device: device as u16,
+            integrator: integrator as u16,
+            server: INTEROP_SERVER.to_string(),
+        }))
+    }
+
+    fn read_node(&mut self) -> Result<Node, DecodeError> {
+        let first = self.read_byte()?;
+        let list_size = self.read_list_size(first)?;
+        if list_size == 0 {
+            return Err(DecodeError::InvalidNode);
+        }
+        let tag = match self.read_value(true)? {
+            Value::Text(text) => text,
+            _ => return Err(DecodeError::InvalidNode),
+        };
+        if tag.is_empty() {
+            return Err(DecodeError::InvalidNode);
+        }
+        let attr_count = (list_size - 1) >> 1;
+        let mut attrs: Vec<(String, AttrValue)> = Vec::new();
+        let mut i = 0usize;
+        while i < attr_count {
+            let key = match self.read_value(true)? {
+                Value::Text(text) => text,
+                _ => return Err(DecodeError::InvalidAttrKey),
+            };
+            let value = match self.read_value(true)? {
+                Value::None => AttrValue::Text(String::new()),
+                Value::Text(text) => AttrValue::Text(text),
+                Value::Jid(jid) => AttrValue::Jid(jid),
+                _ => return Err(DecodeError::InvalidAttrKey),
+            };
+            attrs.push((key, value));
+            i += 1;
+        }
+        let mut node = Node { tag, attrs, content: Content::None };
+        if list_size % 2 == 0 {
+            match self.read_value(false)? {
+                Value::None => {}
+                Value::Bytes(bytes) => node.content = Content::Bytes(bytes),
+                Value::Nodes(nodes) => node.content = Content::Nodes(nodes),
+                _ => return Err(DecodeError::InvalidContent),
+            }
+        }
+        Ok(node)
+    }
+}
+
+fn unpack_char(kind: u8, value: u8) -> Result<u8, DecodeError> {
+    if kind == NIBBLE_8 {
+        match value {
+            0..=9 => Ok(b'0' + value),
+            10 => Ok(b'-'),
+            11 => Ok(b'.'),
+            15 => Ok(0),
+            _ => Err(DecodeError::UnknownToken(kind)),
+        }
+    } else if kind == HEX_8 {
+        match value {
+            0..=9 => Ok(b'0' + value),
+            10..=15 => Ok(b'A' + value - 10),
+            _ => Err(DecodeError::UnknownToken(kind)),
+        }
+    } else {
+        Err(DecodeError::UnknownToken(kind))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jid::Jid;
+
+    /// A tiny known encoding: `tag` is not a token (three bytes), so the whole
+    /// node is the list header, the tag as bytes, and nothing else.
+    #[test]
+    fn empty_node_bytes_are_exact() {
+        let node = Node::new("x");
+        let bytes = encode(&node).unwrap();
+        // 0 (leading byte), LIST_8 with size 1, BINARY_8 length 1, 'x'
+        assert_eq!(bytes, vec![0, LIST_8, 1, BINARY_8, 1, b'x']);
+    }
+
+    #[test]
+    fn tokens_keep_their_bytes() {
+        // "message" is single-byte token 19 in the table this was generated from.
+        assert_eq!(tokens::single_index("message"), Some(19));
+        let bytes = encode(&Node::new("message")).unwrap();
+        assert_eq!(bytes, vec![0, LIST_8, 1, 19]);
+        assert_eq!(decode(&bytes).unwrap(), Node::new("message"));
+    }
+
+    #[test]
+    fn attributes_and_children_round_trip() {
+        let child = Node::new("ping").attr("id", "7");
+        let node = Node::new("iq")
+            .attr("type", "get")
+            .attr("xmlns", "urn:xmpp:ping")
+            .children(vec![child.clone()]);
+        let bytes = encode(&node).unwrap();
+        let back = decode(&bytes).unwrap();
+        assert_eq!(back, node);
+        assert_eq!(back.child("ping"), Some(&child));
+    }
+
+    /// Numbers and booleans are written as text, so they come back as text;
+    /// the encoder is a convenience, not a type the wire keeps.
+    #[test]
+    fn number_and_bool_attributes_are_text_on_the_wire() {
+        let node = Node::new("iq").attr_int("t", 1234567890).attr_bool("flag", true);
+        let back = decode(&encode(&node).unwrap()).unwrap();
+        assert_eq!(back.attr_text("t"), Some("1234567890".to_string()));
+        assert_eq!(back.attr_text("flag"), Some("true".to_string()));
+        assert_eq!(back.attr_value("flag"), Some(&AttrValue::Text("true".to_string())));
+    }
+
+    #[test]
+    fn jid_attributes_round_trip() {
+        let ad = Jid::parse("6281234567:2@s.whatsapp.net").unwrap();
+        let lid = Jid::new_ad("123", 1, 3);
+        let group = Jid::parse("120363000000000000@g.us").unwrap();
+        let node = Node::new("message")
+            .attr_jid("from", &ad)
+            .attr_jid("participant", &lid)
+            .attr_jid("to", &group);
+        let back = decode(&encode(&node).unwrap()).unwrap();
+        assert_eq!(back.attr_jid("from"), Some(ad));
+        assert_eq!(back.attr_jid("participant"), Some(lid));
+        assert_eq!(back.attr_jid("to"), Some(group));
+        // The wire keeps a LID JID as its server plus device, not as raw agent 1.
+        let from_text = Jid::parse("123.1:3@lid").unwrap();
+        let back = decode(&encode(&Node::new("x").attr_jid("p", &from_text)).unwrap()).unwrap();
+        assert_eq!(back.attr_jid("p").unwrap().as_string(), "123:3@lid");
+    }
+
+    #[test]
+    fn packed_strings_round_trip() {
+        // Digits pack as nibbles, uppercase hex as hex, and the odd length sets
+        // the top bit of the length byte.
+        for text in ["1234567890", "12345", "2024-12-24", "ABCDEF", "12.5", "0"] {
+            let node = Node::new("x").attr("v", text);
+            let back = decode(&encode(&node).unwrap()).unwrap();
+            assert_eq!(back.attr_text("v"), Some(text.to_string()));
+        }
+        let bytes = encode(&Node::new("x").attr("v", "1234")).unwrap();
+        // LIST_8, tag 'x' as BINARY_8 1 'x', DICTIONARY? key 'v' is token 78,
+        // NIBBLE_8 with length 2, then the two packed bytes.
+        assert!(bytes.contains(&NIBBLE_8));
+    }
+
+    #[test]
+    fn binary_content_round_trips() {
+        let payload: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let node = Node::new("message").attr("id", "ABCDEF").bytes(payload.clone());
+        let back = decode(&encode(&node).unwrap()).unwrap();
+        assert_eq!(back.content, Content::Bytes(payload));
+    }
+
+    #[test]
+    fn bad_input_is_an_error() {
+        assert_eq!(decode(&[]).unwrap_err(), DecodeError::Empty);
+        assert_eq!(decode(&[0, LIST_8, 5, BINARY_8]).unwrap_err(), DecodeError::UnexpectedEnd);
+        assert_eq!(decode(&[0, 240]).unwrap_err(), DecodeError::InvalidListSize(240));
+        assert_eq!(decode(&[0, LIST_8, 1, 240]).unwrap_err(), DecodeError::UnknownToken(240));
+        assert_eq!(decode(&[0, LIST_8, 1, 19, 1]).unwrap_err(), DecodeError::TrailingBytes(1));
+        // Flag 2 says zlib, and these bytes are not a zlib stream.
+        assert_eq!(decode(&[2, 1, 2, 3]).unwrap_err(), DecodeError::Compression);
+        let mut deep = vec![0u8];
+        let mut i = 0usize;
+        while i < MAX_DEPTH + 4 {
+            deep.push(LIST_8);
+            deep.push(1);
+            i += 1;
+        }
+        assert_eq!(deep.len(), 1 + 2 * (MAX_DEPTH + 4));
+        // Reads a list of one node over and over; the depth limit stops it
+        // before the bytes run out.
+        assert_eq!(decode(&deep).unwrap_err(), DecodeError::TooDeep);
+    }
+
+    #[test]
+    fn packed_payload_is_decompressed() {
+        // zlib("hello") written by Python's zlib.compress(b"hello"): a payload
+        // whose flag byte is 2 is decompressed before the node is read.
+        let compressed: [u8; 13] = [0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15];
+        let mut payload = vec![2u8];
+        payload.extend_from_slice(&compressed);
+        assert_eq!(unpack(&payload, 1024).unwrap(), b"hello".to_vec());
+        assert_eq!(unpack(&payload, 4).unwrap_err(), DecodeError::Compression);
+    }
+
+    #[test]
+    fn node_tree_is_walked_by_tag() {
+        let node = Node::new("iq")
+            .attr("id", "1")
+            .children(vec![Node::new("pair-device").children(vec![
+                Node::new("ref").bytes(vec![1, 2, 3]),
+                Node::new("ref").bytes(vec![4, 5, 6]),
+            ])]);
+        let pair = node.child_path(&["pair-device"]).unwrap();
+        assert_eq!(pair.children_by_tag("ref").len(), 2);
+        assert_eq!(node.child_path(&["pair-device", "ref"]).unwrap().content_bytes(), Some(&[1u8, 2, 3][..]));
+        assert!(node.child("nope").is_none());
+    }
+}

@@ -1,0 +1,516 @@
+//! The little of Protocol Buffers that WhatsApp's handshake needs.
+//!
+//! WhatsApp's protocol is defined in `.proto` files, but the wire format is
+//! simple: each field is a varint tag (field number and wire type) followed by
+//! its value. This module is a hand-written reader and writer for that format,
+//! with no schema compiler and no code generation, and the four handshake
+//! messages of `WAWebProtobufsWa6` written out by hand.
+//!
+//! It covers wire types 0 (varint), 1 (64-bit), 2 (length-delimited) and 5
+//! (32-bit). Groups (3 and 4) are refused: no WhatsApp message uses them.
+//!
+//! ```
+//! use rattlewa::proto::{Reader, Writer, WireType};
+//!
+//! let mut w = Writer::new();
+//! w.varint_field(1, 150);
+//! w.bytes_field(2, b"hi");
+//! let mut r = Reader::new(w.as_bytes());
+//! assert_eq!(r.read_tag().unwrap(), (1, WireType::Varint));
+//! assert_eq!(r.read_varint().unwrap(), 150);
+//! assert_eq!(r.read_tag().unwrap(), (2, WireType::LengthDelimited));
+//! assert_eq!(r.read_bytes().unwrap(), b"hi");
+//! ```
+
+use std::fmt;
+
+/// A protobuf wire type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireType {
+    /// Variable-length integer: int32, int64, uint32, uint64, bool and enums.
+    Varint,
+    /// 8 bytes, little-endian: fixed64, double.
+    Fixed64,
+    /// A varint length followed by that many bytes: strings, bytes, messages.
+    LengthDelimited,
+    /// 4 bytes, little-endian: fixed32, float.
+    Fixed32,
+}
+
+impl WireType {
+    /// The wire type of a tag's low three bits, or `None` for 3, 4, 6 and 7.
+    pub fn from_bits(bits: u8) -> Option<WireType> {
+        match bits {
+            0 => Some(WireType::Varint),
+            1 => Some(WireType::Fixed64),
+            2 => Some(WireType::LengthDelimited),
+            5 => Some(WireType::Fixed32),
+            _ => None,
+        }
+    }
+
+    /// The low three bits of a tag.
+    pub fn bits(self) -> u8 {
+        match self {
+            WireType::Varint => 0,
+            WireType::Fixed64 => 1,
+            WireType::LengthDelimited => 2,
+            WireType::Fixed32 => 5,
+        }
+    }
+}
+
+/// Why bytes are not a valid protobuf message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireError {
+    /// The bytes end inside a varint, a fixed field or a length-delimited field.
+    UnexpectedEnd,
+    /// A varint is longer than ten bytes.
+    VarintTooLong,
+    /// A tag's wire type is not one of 0, 1, 2 or 5 (groups are refused).
+    UnsupportedWireType(u8),
+    /// A field number is zero, which protobuf forbids.
+    ZeroField,
+    /// A length does not fit in the bytes that are left, or in a `usize`.
+    BadLength,
+    /// A length-delimited value that should be text is not UTF-8.
+    BadUtf8,
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WireError::UnexpectedEnd => f.write_str("the bytes end inside a protobuf field"),
+            WireError::VarintTooLong => f.write_str("a varint is longer than ten bytes"),
+            WireError::UnsupportedWireType(bits) => write!(f, "protobuf wire type {bits} is not supported"),
+            WireError::ZeroField => f.write_str("a protobuf field number is zero"),
+            WireError::BadLength => f.write_str("a protobuf length does not fit the bytes left"),
+            WireError::BadUtf8 => f.write_str("a protobuf string is not valid UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+/// A builder of protobuf bytes.
+pub struct Writer {
+    data: Vec<u8>,
+}
+
+impl Writer {
+    /// An empty writer.
+    pub fn new() -> Writer {
+        Writer { data: Vec::new() }
+    }
+
+    /// The bytes written so far.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    /// The bytes written so far, given back.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.data
+    }
+
+    /// A base-128 varint.
+    pub fn varint(&mut self, mut value: u64) {
+        while value >= 0x80 {
+            self.data.push((value & 0x7F) as u8 | 0x80);
+            value >>= 7;
+        }
+        self.data.push(value as u8);
+    }
+
+    /// A tag: the field number shifted left by three, or-ed with the wire type.
+    pub fn tag(&mut self, field: u32, wire: WireType) {
+        self.varint(((field as u64) << 3) | wire.bits() as u64);
+    }
+
+    /// A varint field.
+    pub fn varint_field(&mut self, field: u32, value: u64) {
+        self.tag(field, WireType::Varint);
+        self.varint(value);
+    }
+
+    /// A boolean field, written as a varint of 1 or 0.
+    pub fn bool_field(&mut self, field: u32, value: bool) {
+        self.varint_field(field, if value { 1 } else { 0 });
+    }
+
+    /// A bytes field (wire type 2).
+    pub fn bytes_field(&mut self, field: u32, value: &[u8]) {
+        self.tag(field, WireType::LengthDelimited);
+        self.varint(value.len() as u64);
+        self.data.extend_from_slice(value);
+    }
+
+    /// A string field, the same as a bytes field with UTF-8 inside.
+    pub fn string_field(&mut self, field: u32, value: &str) {
+        self.bytes_field(field, value.as_bytes());
+    }
+
+    /// An embedded message field: a bytes field whose body is another message.
+    pub fn message_field(&mut self, field: u32, body: &[u8]) {
+        self.bytes_field(field, body);
+    }
+}
+
+impl Default for Writer {
+    fn default() -> Writer {
+        Writer::new()
+    }
+}
+
+/// A cursor over protobuf bytes.
+pub struct Reader<'a> {
+    data: &'a [u8],
+    index: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// A reader at the start of `data`.
+    pub fn new(data: &'a [u8]) -> Reader<'a> {
+        Reader { data, index: 0 }
+    }
+
+    /// Whether every byte has been read.
+    pub fn eof(&self) -> bool {
+        self.index >= self.data.len()
+    }
+
+    /// How many bytes are left.
+    pub fn remaining(&self) -> usize {
+        self.data.len() - self.index
+    }
+
+    /// A base-128 varint of at most ten bytes.
+    pub fn read_varint(&mut self) -> Result<u64, WireError> {
+        let mut value: u64 = 0;
+        let mut shift: u32 = 0;
+        let mut count = 0usize;
+        while count < 10 {
+            if self.index >= self.data.len() {
+                return Err(WireError::UnexpectedEnd);
+            }
+            let byte = self.data[self.index];
+            self.index += 1;
+            value |= ((byte & 0x7F) as u64) << shift;
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+            count += 1;
+        }
+        Err(WireError::VarintTooLong)
+    }
+
+    /// A tag: the field number and the wire type.
+    pub fn read_tag(&mut self) -> Result<(u32, WireType), WireError> {
+        let key = self.read_varint()?;
+        let field = (key >> 3) as u32;
+        if field == 0 {
+            return Err(WireError::ZeroField);
+        }
+        let bits = (key & 7) as u8;
+        match WireType::from_bits(bits) {
+            Some(wire) => Ok((field, wire)),
+            None => Err(WireError::UnsupportedWireType(bits)),
+        }
+    }
+
+    /// The body of a length-delimited field. Borrows from the input.
+    pub fn read_bytes(&mut self) -> Result<&'a [u8], WireError> {
+        let length = self.read_varint()? as usize;
+        if length > self.remaining() {
+            return Err(WireError::BadLength);
+        }
+        let value = &self.data[self.index..self.index + length];
+        self.index += length;
+        Ok(value)
+    }
+
+    /// A length-delimited field that should be UTF-8.
+    pub fn read_string(&mut self) -> Result<String, WireError> {
+        match std::str::from_utf8(self.read_bytes()?) {
+            Ok(text) => Ok(text.to_string()),
+            Err(_) => Err(WireError::BadUtf8),
+        }
+    }
+
+    /// A 64-bit field, little-endian.
+    pub fn read_fixed64(&mut self) -> Result<u64, WireError> {
+        if self.remaining() < 8 {
+            return Err(WireError::UnexpectedEnd);
+        }
+        let mut value: u64 = 0;
+        let mut i = 0usize;
+        while i < 8 {
+            value |= (self.data[self.index + i] as u64) << (i * 8);
+            i += 1;
+        }
+        self.index += 8;
+        Ok(value)
+    }
+
+    /// A 32-bit field, little-endian.
+    pub fn read_fixed32(&mut self) -> Result<u32, WireError> {
+        if self.remaining() < 4 {
+            return Err(WireError::UnexpectedEnd);
+        }
+        let mut value: u32 = 0;
+        let mut i = 0usize;
+        while i < 4 {
+            value |= (self.data[self.index + i] as u32) << (i * 8);
+            i += 1;
+        }
+        self.index += 4;
+        Ok(value)
+    }
+
+    /// Skip a field this code does not know, as protobuf requires.
+    pub fn skip(&mut self, wire: WireType) -> Result<(), WireError> {
+        match wire {
+            WireType::Varint => {
+                self.read_varint()?;
+                Ok(())
+            }
+            WireType::Fixed64 => {
+                self.read_fixed64()?;
+                Ok(())
+            }
+            WireType::LengthDelimited => {
+                self.read_bytes()?;
+                Ok(())
+            }
+            WireType::Fixed32 => {
+                self.read_fixed32()?;
+                Ok(())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The handshake messages of WAWebProtobufsWa6
+// ---------------------------------------------------------------------------
+//
+// message HandshakeMessage {
+//   message ClientHello  { optional bytes ephemeral = 1; ... }
+//   message ServerHello  { optional bytes ephemeral = 1; optional bytes static = 2; optional bytes payload = 3; ... }
+//   message ClientFinish { optional bytes static = 1; optional bytes payload = 2; ... }
+//   optional ClientHello  clientHello  = 2;
+//   optional ServerHello  serverHello  = 3;
+//   optional ClientFinish clientFinish = 4;
+// }
+//
+// Only the fields the classic Noise XX handshake uses are kept; new fields
+// (post-quantum handshakes and padding) are skipped when read, because this
+// library does not send them yet.
+
+/// The client's opening message: its ephemeral public key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientHello {
+    /// Field 1: the ephemeral X25519 public key, 32 bytes.
+    pub ephemeral: Vec<u8>,
+}
+
+/// The server's answer: ephemeral key, encrypted static key and payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerHello {
+    /// Field 1: the server's ephemeral public key.
+    pub ephemeral: Vec<u8>,
+    /// Field 2: the server's static public key, encrypted.
+    pub static_key: Vec<u8>,
+    /// Field 3: the noise certificate chain, encrypted.
+    pub payload: Vec<u8>,
+}
+
+/// The client's last message: its encrypted static key and payload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientFinish {
+    /// Field 1: the client's static public key, encrypted.
+    pub static_key: Vec<u8>,
+    /// Field 2: the encrypted `ClientPayload`.
+    pub payload: Vec<u8>,
+}
+
+/// A handshake message: exactly one of the three is set on the wire.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandshakeMessage {
+    /// Field 2.
+    pub client_hello: Option<ClientHello>,
+    /// Field 3.
+    pub server_hello: Option<ServerHello>,
+    /// Field 4.
+    pub client_finish: Option<ClientFinish>,
+}
+
+/// Encode a `HandshakeMessage` with a `ClientHello` holding one ephemeral key.
+pub fn encode_client_hello(ephemeral: &[u8]) -> Vec<u8> {
+    let mut hello = Writer::new();
+    hello.bytes_field(1, ephemeral);
+    let mut message = Writer::new();
+    message.message_field(2, hello.as_bytes());
+    message.into_bytes()
+}
+
+/// Encode a `HandshakeMessage` with a `ServerHello`: the fields the classic
+/// Noise XX handshake puts there. Used by the tests' in-memory server and by
+/// anything that plays the server's part.
+pub fn encode_server_hello(ephemeral: &[u8], static_key: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut hello = Writer::new();
+    hello.bytes_field(1, ephemeral);
+    hello.bytes_field(2, static_key);
+    hello.bytes_field(3, payload);
+    let mut message = Writer::new();
+    message.message_field(3, hello.as_bytes());
+    message.into_bytes()
+}
+
+/// Encode a `HandshakeMessage` with a `ClientFinish`.
+pub fn encode_client_finish(static_key: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut finish = Writer::new();
+    finish.bytes_field(1, static_key);
+    finish.bytes_field(2, payload);
+    let mut message = Writer::new();
+    message.message_field(4, finish.as_bytes());
+    message.into_bytes()
+}
+
+fn decode_client_hello(data: &[u8]) -> Result<ClientHello, WireError> {
+    let mut hello = ClientHello::default();
+    let mut reader = Reader::new(data);
+    while !reader.eof() {
+        let (field, wire) = reader.read_tag()?;
+        if field == 1 && wire == WireType::LengthDelimited {
+            hello.ephemeral = reader.read_bytes()?.to_vec();
+        } else {
+            reader.skip(wire)?;
+        }
+    }
+    Ok(hello)
+}
+
+fn decode_server_hello(data: &[u8]) -> Result<ServerHello, WireError> {
+    let mut hello = ServerHello::default();
+    let mut reader = Reader::new(data);
+    while !reader.eof() {
+        let (field, wire) = reader.read_tag()?;
+        if wire != WireType::LengthDelimited {
+            reader.skip(wire)?;
+            continue;
+        }
+        match field {
+            1 => hello.ephemeral = reader.read_bytes()?.to_vec(),
+            2 => hello.static_key = reader.read_bytes()?.to_vec(),
+            3 => hello.payload = reader.read_bytes()?.to_vec(),
+            _ => reader.skip(wire)?,
+        }
+    }
+    Ok(hello)
+}
+
+fn decode_client_finish(data: &[u8]) -> Result<ClientFinish, WireError> {
+    let mut finish = ClientFinish::default();
+    let mut reader = Reader::new(data);
+    while !reader.eof() {
+        let (field, wire) = reader.read_tag()?;
+        if wire != WireType::LengthDelimited {
+            reader.skip(wire)?;
+            continue;
+        }
+        match field {
+            1 => finish.static_key = reader.read_bytes()?.to_vec(),
+            2 => finish.payload = reader.read_bytes()?.to_vec(),
+            _ => reader.skip(wire)?,
+        }
+    }
+    Ok(finish)
+}
+
+/// Read a `HandshakeMessage`: the first frame the client gets after its hello,
+/// or the frames the server reads from the client.
+pub fn decode_handshake(data: &[u8]) -> Result<HandshakeMessage, WireError> {
+    let mut message = HandshakeMessage::default();
+    let mut reader = Reader::new(data);
+    while !reader.eof() {
+        let (field, wire) = reader.read_tag()?;
+        if wire != WireType::LengthDelimited {
+            reader.skip(wire)?;
+            continue;
+        }
+        match field {
+            2 => message.client_hello = Some(decode_client_hello(reader.read_bytes()?)?),
+            3 => message.server_hello = Some(decode_server_hello(reader.read_bytes()?)?),
+            4 => message.client_finish = Some(decode_client_finish(reader.read_bytes()?)?),
+            _ => reader.skip(wire)?,
+        }
+    }
+    Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_matches_the_spec_examples() {
+        let mut w = Writer::new();
+        w.varint(150);
+        assert_eq!(w.as_bytes(), &[0x96, 0x01]);
+        let mut w = Writer::new();
+        w.varint(300);
+        assert_eq!(w.as_bytes(), &[0xAC, 0x02]);
+        let mut r = Reader::new(&[0x96, 0x01]);
+        assert_eq!(r.read_varint().unwrap(), 150);
+    }
+
+    #[test]
+    fn client_hello_bytes_are_exact() {
+        // HandshakeMessage{clientHello: ClientHello{ephemeral: [1, 2, 3]}}:
+        // field 2, wire 2 -> tag 0x12; length 5; field 1, wire 2 -> 0x0A;
+        // length 3; the three bytes.
+        let bytes = encode_client_hello(&[1, 2, 3]);
+        assert_eq!(bytes, vec![0x12, 5, 0x0A, 3, 1, 2, 3]);
+        let message = decode_handshake(&bytes).unwrap();
+        assert_eq!(message.client_hello.unwrap().ephemeral, vec![1, 2, 3]);
+        assert!(message.server_hello.is_none());
+    }
+
+    #[test]
+    fn client_finish_round_trips() {
+        let bytes = encode_client_finish(&[9, 8], &[7, 6, 5]);
+        let message = decode_handshake(&bytes).unwrap();
+        let finish = message.client_finish.unwrap();
+        assert_eq!(finish.static_key, vec![9, 8]);
+        assert_eq!(finish.payload, vec![7, 6, 5]);
+    }
+
+    #[test]
+    fn server_hello_is_read_and_unknown_fields_are_skipped() {
+        let mut hello = Writer::new();
+        hello.bytes_field(1, &[1u8; 32]);
+        hello.bytes_field(2, &[2u8; 48]);
+        hello.bytes_field(3, &[3u8; 16]);
+        hello.varint_field(9, 1); // a post-quantum mode this version does not know
+        let mut message = Writer::new();
+        message.message_field(3, hello.as_bytes());
+        let decoded = decode_handshake(message.as_bytes()).unwrap();
+        let server = decoded.server_hello.unwrap();
+        assert_eq!(server.ephemeral.len(), 32);
+        assert_eq!(server.static_key.len(), 48);
+        assert_eq!(server.payload.len(), 16);
+    }
+
+    #[test]
+    fn bad_protobuf_is_an_error() {
+        assert_eq!(Reader::new(&[0x80]).read_varint().unwrap_err(), WireError::UnexpectedEnd);
+        assert_eq!(Reader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]).read_varint().unwrap_err(), WireError::VarintTooLong);
+        assert_eq!(Reader::new(&[0x00]).read_tag().unwrap_err(), WireError::ZeroField);
+        assert_eq!(Reader::new(&[0x0B]).read_tag().unwrap_err(), WireError::UnsupportedWireType(3));
+        let mut reader = Reader::new(&[0x0A, 0x05, 1, 2]);
+        assert_eq!(reader.read_tag().unwrap(), (1, WireType::LengthDelimited));
+        assert_eq!(reader.read_bytes().unwrap_err(), WireError::BadLength);
+    }
+}

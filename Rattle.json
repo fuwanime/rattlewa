@@ -1,0 +1,11 @@
+{
+  "name": "rattlewa",
+  "version": "0.1.0",
+  "crates": {
+    "rattlewa": {
+      "path": ".",
+      "deps": ["std", "crypto", "compress", "ws", "tls", "x509", "client"],
+      "const_eval": true
+    }
+  }
+}

@@ -1,0 +1,27 @@
+//! The channel that carries WhatsApp's frames.
+//!
+//! The protocol runs over a WebSocket of binary messages. That is the only
+//! thing this trait says: send a binary message, receive the next one, close.
+//! Everything above it (the 3-byte frame length, the Noise encryption, the
+//! binary XML) is in [`crate::frame`] and the modules beside it, so the
+//! protocol can be tested without a socket and carried over something else
+//! when needed.
+//!
+//! The real implementation, over TLS and RFC 6455 with Open Rattle's `client`
+//! and `ws` crates, is [`crate::ws_transport::WebSocketTransport`].
+
+use std::io;
+
+/// A channel of binary messages, in order and reliable.
+pub trait Transport {
+    /// Send one message whole.
+    fn send_binary(&mut self, data: &[u8]) -> io::Result<()>;
+
+    /// The next message, or `Ok(None)` when the peer closed the channel
+    /// cleanly. A connection that ends without the closing handshake is an
+    /// error, not `None`.
+    fn recv_binary(&mut self) -> io::Result<Option<Vec<u8>>>;
+
+    /// Start the closing handshake.
+    fn close(&mut self) -> io::Result<()>;
+}

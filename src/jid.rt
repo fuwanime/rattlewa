@@ -1,0 +1,436 @@
+//! WhatsApp identifiers, called JIDs.
+//!
+//! A JID names an entity on WhatsApp. There are two shapes:
+//!
+//! - A **regular** JID is `user@server`: a phone number on `s.whatsapp.net`, a
+//!   group on `g.us`, a newsletter on `newsletter`, and so on.
+//! - An **AD JID** names one device of a user: `user:device@server`, or
+//!   `user.agent:device@server` when the server is implicit. The agent (also
+//!   called the domain type) is 0 for `s.whatsapp.net`, 1 for `lid`, 128 for
+//!   `hosted` and 129 for `hosted.lid`.
+//!
+//! This is a port of whatsmeow's `types/jid.go` (MPL-2.0). It is data only: no
+//! I/O, no clocks, and no proof obligations yet. The parser is total and refuses
+//! with an error rather than panicking on malformed text.
+
+use std::fmt;
+
+/// The server of an ordinary user account.
+pub const DEFAULT_USER_SERVER: &str = "s.whatsapp.net";
+/// The server of a group.
+pub const GROUP_SERVER: &str = "g.us";
+/// The legacy server of a user account; still seen in old messages.
+pub const LEGACY_USER_SERVER: &str = "c.us";
+/// The server of a broadcast list.
+pub const BROADCAST_SERVER: &str = "broadcast";
+/// The server of a LID (a privacy-preserving user id).
+pub const HIDDEN_USER_SERVER: &str = "lid";
+/// The server of a Messenger interop account.
+pub const MESSENGER_SERVER: &str = "msgr";
+/// The server of an interoperability account.
+pub const INTEROP_SERVER: &str = "interop";
+/// The server of a newsletter (channel).
+pub const NEWSLETTER_SERVER: &str = "newsletter";
+/// The server of a hosted account.
+pub const HOSTED_SERVER: &str = "hosted";
+/// The server of a hosted LID account.
+pub const HOSTED_LID_SERVER: &str = "hosted.lid";
+/// The server of a bot account.
+pub const BOT_SERVER: &str = "bot";
+
+/// The domain type of a JID on `s.whatsapp.net`.
+pub const WHATSAPP_DOMAIN: u8 = 0;
+/// The domain type of a LID.
+pub const LID_DOMAIN: u8 = 1;
+/// The domain type of a hosted account.
+pub const HOSTED_DOMAIN: u8 = 128;
+/// The domain type of a hosted LID.
+pub const HOSTED_LID_DOMAIN: u8 = 129;
+
+/// Why a JID could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JidError {
+    /// The text has more than one `@`.
+    UnexpectedAt,
+    /// The device part has more than one `:`.
+    UnexpectedColons,
+    /// The AD part has more than one `.`.
+    UnexpectedDots,
+    /// The agent (or domain type) is not a number in 0..=255.
+    BadAgent,
+    /// The device is not a number in 0..=65535.
+    BadDevice,
+}
+
+impl fmt::Display for JidError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            JidError::UnexpectedAt => "a JID has at most one '@'",
+            JidError::UnexpectedColons => "the device part of a JID has at most one ':'",
+            JidError::UnexpectedDots => "the AD part of a JID has at most one '.'",
+            JidError::BadAgent => "the agent of a JID is not a number in 0..=255",
+            JidError::BadDevice => "the device of a JID is not a number in 0..=65535",
+        })
+    }
+}
+
+impl std::error::Error for JidError {}
+
+/// A WhatsApp identifier: user, server and, for one device, agent and device.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Jid {
+    /// The user part: a phone number, a group id, `status`, and so on.
+    pub user: String,
+    /// The agent (domain type) as it was written; 0 unless the JID is an AD JID
+    /// on a server that is not `s.whatsapp.net`.
+    pub raw_agent: u8,
+    /// The device number; 0 for "any device" or a non-user JID.
+    pub device: u16,
+    /// The integrator of an `interop` JID; 0 otherwise.
+    pub integrator: u16,
+    /// The server, such as `s.whatsapp.net` or `g.us`.
+    pub server: String,
+}
+
+impl Jid {
+    /// A JID with no server. The empty JID, as `Jid::default()` gives it.
+    pub fn empty() -> Jid {
+        Jid { user: String::new(), raw_agent: 0, device: 0, integrator: 0, server: String::new() }
+    }
+
+    /// A regular JID: `user@server`.
+    pub fn new(user: &str, server: &str) -> Jid {
+        Jid { user: user.to_string(), raw_agent: 0, device: 0, integrator: 0, server: server.to_string() }
+    }
+
+    /// An AD JID from its parts. As in whatsmeow, an agent that names a server
+    /// on its own (`1` for LID, `128` for hosted, `129` for hosted LID) moves to
+    /// the server and leaves `raw_agent` at 0; `0` is `s.whatsapp.net`.
+    pub fn new_ad(user: &str, agent: u8, device: u16) -> Jid {
+        match agent {
+            LID_DOMAIN => Jid { user: user.to_string(), raw_agent: 0, device, integrator: 0, server: HIDDEN_USER_SERVER.to_string() },
+            HOSTED_DOMAIN => Jid { user: user.to_string(), raw_agent: 0, device, integrator: 0, server: HOSTED_SERVER.to_string() },
+            HOSTED_LID_DOMAIN => Jid { user: user.to_string(), raw_agent: 0, device, integrator: 0, server: HOSTED_LID_SERVER.to_string() },
+            WHATSAPP_DOMAIN => Jid { user: user.to_string(), raw_agent: 0, device, integrator: 0, server: DEFAULT_USER_SERVER.to_string() },
+            other => Jid { user: user.to_string(), raw_agent: other, device, integrator: 0, server: String::new() },
+        }
+    }
+
+    /// The agent that goes on the wire for this JID: the server decides it when
+    /// the server is one of the four that have a domain type, and `raw_agent`
+    /// otherwise.
+    pub fn actual_agent(&self) -> u8 {
+        if self.server == DEFAULT_USER_SERVER {
+            WHATSAPP_DOMAIN
+        } else if self.server == HIDDEN_USER_SERVER {
+            LID_DOMAIN
+        } else if self.server == HOSTED_SERVER {
+            HOSTED_DOMAIN
+        } else if self.server == HOSTED_LID_SERVER {
+            HOSTED_LID_DOMAIN
+        } else {
+            self.raw_agent
+        }
+    }
+
+    /// The user part as a number, or 0 if it is not one. Only meaningful for a
+    /// user account, not for a group or a broadcast list.
+    pub fn user_u64(&self) -> u64 {
+        match parse_u64(&self.user) {
+            Some(value) => value,
+            None => 0,
+        }
+    }
+
+    /// The same JID with no agent and device.
+    pub fn to_non_ad(&self) -> Jid {
+        Jid {
+            user: self.user.clone(),
+            raw_agent: 0,
+            device: 0,
+            integrator: self.integrator,
+            server: self.server.clone(),
+        }
+    }
+
+    /// The user part of the Signal address for this JID: `user` or `user_agent`
+    /// when the agent is not 0.
+    pub fn signal_address_user(&self) -> String {
+        let agent = self.actual_agent();
+        if agent != 0 {
+            format!("{}_{}", self.user, agent)
+        } else {
+            self.user.clone()
+        }
+    }
+
+    /// Whether this is a broadcast list other than the status broadcast.
+    pub fn is_broadcast_list(&self) -> bool {
+        self.server == BROADCAST_SERVER && self.user != "status"
+    }
+
+    /// Whether this is a bot account: server `bot`, or a user that is one of
+    /// Meta AI's numbers on `s.whatsapp.net`.
+    pub fn is_bot(&self) -> bool {
+        if self.server == BOT_SERVER {
+            return true;
+        }
+        if self.server != DEFAULT_USER_SERVER || self.device != 0 {
+            return false;
+        }
+        let bytes = self.user.as_bytes();
+        if bytes.len() == 11 && self.user.starts_with("1313555") {
+            return all_digits(&bytes[7..]);
+        }
+        if bytes.len() == 12 && self.user.starts_with("131655500") {
+            return all_digits(&bytes[9..]);
+        }
+        false
+    }
+
+    /// Whether the JID has no server, which all real JIDs have.
+    pub fn is_empty(&self) -> bool {
+        self.server.is_empty()
+    }
+
+    /// Whether the JID names one device (an AD JID).
+    pub fn is_ad(&self) -> bool {
+        self.device != 0 || self.raw_agent != 0 || self.integrator != 0
+    }
+
+    /// Always the full form, `user.agent:device@server`, even where the shorter
+    /// form would parse back to the same JID.
+    pub fn ad_string(&self) -> String {
+        format!("{}.{}:{}@{}", self.user, self.raw_agent, self.device, self.server)
+    }
+
+    /// The shortest form that parses back to this JID: `server` alone when the
+    /// user is empty, `user.agent:device@server` when there is an agent,
+    /// `user:device@server` when there is a device, and `user@server` otherwise.
+    pub fn as_string(&self) -> String {
+        if self.server.is_empty() {
+            String::new()
+        } else if self.raw_agent > 0 {
+            format!("{}.{}:{}@{}", self.user, self.raw_agent, self.device, self.server)
+        } else if self.device > 0 {
+            format!("{}:{}@{}", self.user, self.device, self.server)
+        } else if !self.user.is_empty() {
+            format!("{}@{}", self.user, self.server)
+        } else {
+            self.server.clone()
+        }
+    }
+
+    /// Read a JID from text, the inverse of [`Jid::as_string`] for every form
+    /// that function writes. Text without `@` is a server with no user, as
+    /// `ParseJID("g.us")` in whatsmeow gives.
+    pub fn parse(text: &str) -> Result<Jid, JidError> {
+        let (user_text, server) = match text.split_once('@') {
+            Some((user, server)) => {
+                if server.contains('@') {
+                    return Err(JidError::UnexpectedAt);
+                }
+                (user, server)
+            }
+            None => return Ok(Jid::new("", text)),
+        };
+        let mut jid = Jid { user: user_text.to_string(), raw_agent: 0, device: 0, integrator: 0, server: server.to_string() };
+        if user_text.contains('.') {
+            let (user, ad) = match user_text.split_once('.') {
+                Some(pair) => pair,
+                None => return Err(JidError::UnexpectedDots),
+            };
+            if ad.contains('.') {
+                return Err(JidError::UnexpectedDots);
+            }
+            jid.user = user.to_string();
+            if ad.contains(':') {
+                let (agent_text, device_text) = match ad.split_once(':') {
+                    Some(pair) => pair,
+                    None => return Err(JidError::UnexpectedColons),
+                };
+                if device_text.contains(':') {
+                    return Err(JidError::UnexpectedColons);
+                }
+                jid.raw_agent = parse_u8(agent_text).ok_or(JidError::BadAgent)?;
+                jid.device = parse_u16(device_text).ok_or(JidError::BadDevice)?;
+            } else {
+                jid.raw_agent = parse_u8(ad).ok_or(JidError::BadAgent)?;
+            }
+        } else if user_text.contains(':') {
+            let (user, device_text) = match user_text.split_once(':') {
+                Some(pair) => pair,
+                None => return Err(JidError::UnexpectedColons),
+            };
+            if device_text.contains(':') {
+                return Err(JidError::UnexpectedColons);
+            }
+            jid.user = user.to_string();
+            jid.device = parse_u16(device_text).ok_or(JidError::BadDevice)?;
+        }
+        Ok(jid)
+    }
+}
+
+impl Default for Jid {
+    fn default() -> Jid {
+        Jid::empty()
+    }
+}
+
+impl fmt::Display for Jid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_string())
+    }
+}
+
+/// The server-only JID of a group, `g.us`.
+pub fn group_server_jid() -> Jid {
+    Jid::new("", GROUP_SERVER)
+}
+
+/// The status broadcast, `status@broadcast`.
+pub fn status_broadcast_jid() -> Jid {
+    Jid::new("status", BROADCAST_SERVER)
+}
+
+/// WhatsApp's own user, `0@s.whatsapp.net`.
+pub fn psa_jid() -> Jid {
+    Jid::new("0", DEFAULT_USER_SERVER)
+}
+
+/// The official business account, `16505361212@c.us`.
+pub fn official_business_jid() -> Jid {
+    Jid::new("16505361212", LEGACY_USER_SERVER)
+}
+
+/// Meta AI, `13135550002@s.whatsapp.net`.
+pub fn meta_ai_jid() -> Jid {
+    Jid::new("13135550002", DEFAULT_USER_SERVER)
+}
+
+/// Whether every byte is an ASCII digit.
+fn all_digits(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] < b'0' || bytes[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Digits only, fitting in `u8`; `None` for empty or anything else.
+fn parse_u8(text: &str) -> Option<u8> {
+    match parse_u64(text) {
+        Some(value) if value <= 255 => Some(value as u8),
+        _ => None,
+    }
+}
+
+/// Digits only, fitting in `u16`; `None` for empty or anything else.
+fn parse_u16(text: &str) -> Option<u16> {
+    match parse_u64(text) {
+        Some(value) if value <= 65535 => Some(value as u16),
+        _ => None,
+    }
+}
+
+/// Digits only, fitting in `u64`; `None` for empty or anything else.
+fn parse_u64(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value: u64 = 0;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        // Checked, so malformed text is an error and never an abort: the dialect
+        // turns `*` and `+` into aborting checks.
+        let scaled = match value.checked_mul(10) {
+            Some(v) => v,
+            None => return None,
+        };
+        value = match scaled.checked_add(digit) {
+            Some(v) => v,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_user_jid_round_trips() {
+        let jid = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        assert_eq!(jid.user, "6281234567890");
+        assert_eq!(jid.server, DEFAULT_USER_SERVER);
+        assert_eq!(jid.device, 0);
+        assert_eq!(jid.as_string(), "6281234567890@s.whatsapp.net");
+    }
+
+    #[test]
+    fn device_and_agent_round_trip() {
+        let jid = Jid::parse("123.1:2@lid").unwrap();
+        assert_eq!(jid.user, "123");
+        assert_eq!(jid.raw_agent, 1);
+        assert_eq!(jid.device, 2);
+        assert_eq!(jid.server, "lid");
+        assert_eq!(jid.as_string(), "123.1:2@lid");
+        assert_eq!(jid.ad_string(), "123.1:2@lid");
+    }
+
+    #[test]
+    fn server_only_text_is_a_server_jid() {
+        let jid = Jid::parse("g.us").unwrap();
+        assert!(!jid.is_empty());
+        assert_eq!(jid.user, "");
+        assert_eq!(jid.server, "g.us");
+        assert_eq!(jid.as_string(), "g.us");
+    }
+
+    #[test]
+    fn ad_agent_chooses_the_server() {
+        let lid = Jid::new_ad("12345", LID_DOMAIN, 3);
+        assert_eq!(lid.server, HIDDEN_USER_SERVER);
+        assert_eq!(lid.raw_agent, 0);
+        assert_eq!(lid.actual_agent(), LID_DOMAIN);
+        assert_eq!(lid.signal_address_user(), "12345_1");
+    }
+
+    #[test]
+    fn bad_parts_are_errors_not_panics() {
+        assert_eq!(Jid::parse("a:b:c@s.whatsapp.net"), Err(JidError::UnexpectedColons));
+        assert_eq!(Jid::parse("1.x:2@lid"), Err(JidError::BadAgent));
+        assert_eq!(Jid::parse("1.0:x@lid"), Err(JidError::BadDevice));
+        assert_eq!(Jid::parse("1.0:1:2@lid"), Err(JidError::UnexpectedColons));
+        assert_eq!(Jid::parse("a@b@c"), Err(JidError::UnexpectedAt));
+    }
+
+    #[test]
+    fn empty_jid_is_silent() {
+        let jid = Jid::empty();
+        assert!(jid.is_empty());
+        assert_eq!(jid.as_string(), "");
+        assert_eq!(format!("{jid}"), "");
+    }
+
+    #[test]
+    fn status_is_not_a_broadcast_list() {
+        assert!(Jid::parse("123@broadcast").unwrap().is_broadcast_list());
+        assert!(!status_broadcast_jid().is_broadcast_list());
+        assert!(Jid::parse("13135550002@s.whatsapp.net").unwrap().is_bot());
+        assert!(Jid::parse("1234@bot").unwrap().is_bot());
+        assert!(!Jid::parse("621234@bot").unwrap().is_bot());
+    }
+}

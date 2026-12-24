@@ -1,0 +1,89 @@
+//! `rattlewa`: a WhatsApp Web (multi-device) protocol library, written in
+//! Rattle.
+//!
+//! WhatsApp's multi-device protocol is what whatsmeow (Go), Baileys
+//! (TypeScript), zapo (Go) and hypermeow (a whatsmeow fork) speak: a
+//! WebSocket to `wss://web.whatsapp.com/ws/chat`, a Noise XX handshake over
+//! it, then binary XML nodes that carry protobuf messages encrypted with the
+//! Signal protocol. This crate is that stack, module by module, in Rattle's
+//! Rust dialect.
+//!
+//! # What is here
+//!
+//! | Module | What it does |
+//! |---|---|
+//! | [`jid`] | WhatsApp identifiers: `user@server`, device and agent parts, parsing and printing |
+//! | [`tokens`] | WhatsApp's token tables for the binary XML (generated) |
+//! | [`binary`] | the binary XML: [`binary::Node`], [`binary::encode`], [`binary::decode`], zlib unpacking |
+//! | [`proto`] | the protobuf wire format and the three `HandshakeMessage` parts |
+//! | [`noise`] | `Noise_XX_25519_AESGCM_SHA256`: the handshake state machine and the transport cipher |
+//! | [`certificate`] | the server's Noise certificate chain: parsing and every check except the XEdDSA signatures |
+//! | [`frame`] | WhatsApp's 3-byte-length frames over a binary-message transport, plain and Noise-encrypted |
+//! | [`transport`] | the [`transport::Transport`] trait: a channel of binary messages |
+//! | [`ws_transport`] | that trait over `wss://`, with TLS 1.3 and certificate checking from Open Rattle's stack |
+//! | [`store`] | the device: keys, registration id, and the store interface |
+//! | [`handshake`] | the client's side of the Noise handshake, start to finish |
+//!
+//! # Example
+//!
+//! ```
+//! use rattlewa::binary::{self, Node};
+//!
+//! let node = Node::new("iq").attr("id", "1").attr("type", "get").children(vec![Node::new("ping")]);
+//! let bytes = binary::encode(&node).unwrap();
+//! assert_eq!(binary::decode(&bytes).unwrap(), node);
+//! ```
+//!
+//! # Status
+//!
+//! This is the protocol core of a WhatsApp client: everything up to and
+//! including an encrypted, authenticated connection to the server. The parts
+//! that make it a *usable* jadibot (Signal sessions and prekeys, the
+//! `ClientPayload` that pairs a device, storing sessions, sending and
+//! receiving messages, media, app state) are the next phases, written out in
+//! `docs/ROADMAP.md`.
+//!
+//! Nothing here has been compiled yet: the Rattle compiler needs an x86-64
+//! machine with AVX2, 16 GiB of memory and about six hours for the first
+//! build, and the machine this was written on has none of that. The tests in
+//! each module are the specification to run first: two of them are checked
+//! against vectors computed independently with Python's `cryptography` and
+//! `zlib`, and the rest against values from the protocol.
+//!
+//! # Where the knowledge comes from
+//!
+//! The protocol details, the token tables, the certificate authority key and
+//! the handshake flow follow whatsmeow (MPL-2.0) and its fork hypermeow; see
+//! `NOTICE`. The cryptography is Open Rattle's `crypto` crate (SHA-2, HMAC,
+//! HKDF, AES-256-GCM, X25519, OS random), the WebSocket is `client` + `ws`,
+//! the TLS is `tls` + `x509`, and the zlib is `compress`.
+
+#![dialect(Rust)]
+
+pub mod binary;
+pub mod certificate;
+pub mod frame;
+pub mod handshake;
+pub mod jid;
+pub mod noise;
+pub mod proto;
+pub mod store;
+pub mod tokens;
+pub mod transport;
+pub mod ws_transport;
+
+/// The WhatsApp Web version these defaults follow (whatsmeow's `waVersion` at
+/// the time of writing): 2.3000.1059329154.
+pub const WA_VERSION_MAJOR: u32 = 2;
+/// The second part of [`WA_VERSION_MAJOR`]'s version.
+pub const WA_VERSION_MINOR: u32 = 3000;
+/// The third part of [`WA_VERSION_MAJOR`]'s version.
+pub const WA_VERSION_PATCH: u32 = 1059329154;
+
+/// The WhatsApp Web version as the dotted text the protocol sends.
+pub fn wa_version_string() -> &'static str {
+    "2.3000.1059329154"
+}
+
+/// The `Origin` header WhatsApp's WebSocket expects.
+pub use crate::ws_transport::ORIGIN;
