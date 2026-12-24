@@ -70,14 +70,14 @@ fn main() {
     };
     println!("device: {} (registration id {})", device.id.as_string(), device.registration_id);
 
-    let trusted = match roots::system_roots() {
-        Ok(roots) => roots,
+    let (trusted, skipped) = match roots::system_roots_reporting() {
+        Ok(pair) => pair,
         Err(error) => {
             eprintln!("bot: the system's certificate authorities could not be read: {error}");
             std::process::exit(1);
         }
     };
-    println!("trusting {} certificate authorities", trusted.len());
+    println!("trusting {} certificate authorities ({skipped} skipped as unreadable)", trusted.len());
 
     let mut client = match Client::connect(device, Arc::new(trusted), CONNECT_TIMEOUT) {
         Ok(client) => client,

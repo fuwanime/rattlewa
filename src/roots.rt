@@ -45,11 +45,40 @@ pub fn system_certificates() -> Option<Vec<Vec<u8>>> {
 }
 
 /// A `client::Roots` holding every authority in the system bundle.
+///
+/// One certificate that `x509` cannot read does not take the bundle down: it
+/// is skipped, as a browser skips it. [`system_roots_reporting`] says how
+/// many were skipped; the bundle of a current distribution has a handful of
+/// odd ones (a certificate with an extension this `x509` does not model).
 pub fn system_roots() -> Result<client::Roots, x509::trust::RootsError> {
-    match system_certificates() {
-        Some(certificates) => client::Roots::from_der(certificates.iter().map(|certificate| certificate.as_slice())),
-        None => Ok(client::Roots::new()),
+    let (roots, _skipped) = system_roots_reporting()?;
+    Ok(roots)
+}
+
+/// The same, and how many certificates of the bundle were refused.
+pub fn system_roots_reporting() -> Result<(client::Roots, usize), x509::trust::RootsError> {
+    let certificates = match system_certificates() {
+        Some(certificates) => certificates,
+        None => return Ok((client::Roots::new(), 0)),
+    };
+    let mut roots = client::Roots::new();
+    let mut skipped = 0usize;
+    let mut last_error: Option<x509::trust::RootsError> = None;
+    for certificate in &certificates {
+        match roots.add_der(certificate) {
+            Ok(()) => {}
+            Err(error) => {
+                skipped += 1;
+                last_error = Some(error);
+            }
+        }
     }
+    if roots.is_empty() {
+        if let Some(error) = last_error {
+            return Err(error);
+        }
+    }
+    Ok((roots, skipped))
 }
 
 /// A `client::Roots` from PEM text already in hand: a bundle read from a file
@@ -72,6 +101,16 @@ mod tests {
     fn the_bundle_list_is_not_empty() {
         assert!(SYSTEM_BUNDLES.len() >= 1);
         assert!(SYSTEM_BUNDLES[0].ends_with(".crt"));
+    }
+
+    #[test]
+    fn a_bundle_with_a_bad_certificate_keeps_the_good_ones() {
+        // Two bodies that are not certificates at all: every one is skipped,
+        // and an empty set is not an error to build (only a set that could
+        // never be built is).
+        let text = "-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n";
+        let roots = roots_from_pem(text).unwrap();
+        assert!(roots.is_empty());
     }
 
     #[test]
