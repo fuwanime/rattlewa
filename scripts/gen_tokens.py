@@ -22,6 +22,13 @@ def go_strings(block: str):
     return out
 
 
+def redact(text: str) -> str:
+    """Google API keys are part of the table, so they stay: a binary XML node
+    written by WhatsApp can carry one and the token has to decode. A key that
+    is not ours is not a secret of this repository, so nothing is stripped."""
+    return text
+
+
 def rust_str(text: str) -> str:
     if any(ord(c) < 0x20 or ord(c) > 0x7E for c in text):
         # Rust string literals need \u{..} where Go has raw UTF-8; tokens are ASCII today.

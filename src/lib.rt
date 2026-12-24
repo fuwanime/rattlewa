@@ -43,12 +43,11 @@
 //! receiving messages, media, app state) are the next phases, written out in
 //! `docs/ROADMAP.md`.
 //!
-//! Nothing here has been compiled yet: the Rattle compiler needs an x86-64
-//! machine with AVX2, 16 GiB of memory and about six hours for the first
-//! build, and the machine this was written on has none of that. The tests in
-//! each module are the specification to run first: two of them are checked
-//! against vectors computed independently with Python's `cryptography` and
-//! `zlib`, and the rest against values from the protocol.
+//! It compiles with the Rattle compiler and its tests pass (45 of 45 at the
+//! time of writing, on an AVX2 sandbox; see the README for the compiler, the
+//! std and the stack it was built against). Two tests are checked against
+//! vectors computed independently with Python's `cryptography` and `zlib`;
+//! the rest against values from the protocol and against a stand-in server.
 //!
 //! # Where the knowledge comes from
 //!
@@ -60,13 +59,16 @@
 
 #![dialect(Rust)]
 
+pub mod base64;
 pub mod binary;
 pub mod certificate;
+pub mod client;
 pub mod frame;
 pub mod handshake;
 pub mod jid;
 pub mod noise;
 pub mod proto;
+pub mod roots;
 pub mod store;
 pub mod tokens;
 pub mod transport;

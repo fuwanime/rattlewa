@@ -1,0 +1,946 @@
+//! The client loop: what comes after the handshake.
+//!
+//! [`crate::handshake::client_handshake`] leaves a [`NoiseFrameSocket`]: a
+//! channel that carries encrypted frames. This module turns that channel into
+//! a session: it decodes each frame into a [`Node`], sends nodes back, waits
+//! for the reply to an `iq` by its `id`, acknowledges what it is given, and
+//! keeps the connection alive with `ping`. It is the Rattle counterpart of the
+//! outer half of whatsmeow's `client.go` (the parts that do not need Signal:
+//! the handshake, the frame loop, `iq` correlation, `ack` and the keepalive).
+//!
+//! ```no_run
+//! use rattlewa::client::{Client, ClientError};
+//! use rattlewa::store::Device;
+//! use std::time::Duration;
+//!
+//! let device = Device::generate().unwrap();
+//! let mut client = Client::connect(device, Duration::from_secs(30)).unwrap();
+//! let pong = client.ping().unwrap();
+//! # let _ = pong;
+//! ```
+//!
+//! # What is missing here
+//!
+//! Signal: there are no sessions, no prekeys and no message encryption, so
+//! the `enc` children of a `message` node cannot be opened yet, and a
+//! `ClientPayload` is a bare login payload (no identity key, no signed prekey)
+//! — the server answers it with a `failure` until the Signal phase of
+//! `docs/ROADMAP.md` is done. Everything around that — the transport, the
+//! handshake, the frame loop, the `iq` and `ack` plumbing, the keepalive — is
+//! real and tested against a stand-in server in this module's tests.
+
+use crate::binary::{self, AttrValue, Node};
+use crate::certificate::{self, SignatureVerifier};
+use crate::frame::{FrameError, FrameSocket, NoiseFrameSocket};
+use crate::handshake::{self, HandshakeError};
+use crate::noise::NoiseCipher;
+use crate::proto;
+use crate::store::{Device, KeyPair};
+use crate::transport::Transport;
+use crate::ws_transport::WebSocketTransport;
+use std::collections::VecDeque;
+use std::fmt;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a request may wait for its answer when the caller gives no
+/// timeout: whatsmeow's `ResponseTimeout`.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The iq namespace for a ping, as whatsmeow sends it.
+pub const PING_NAMESPACE: &str = "w:p";
+/// The iq namespace for the passive/active switch after login.
+pub const PASSIVE_NAMESPACE: &str = "passive";
+/// The namespace of the server's `stream:features` iq.
+pub const STREAM_FEATURES_NAMESPACE: &str = "w:web";
+/// The version of the WhatsApp Web protocol this client speaks, as `ClientPayload`.
+pub const CONNECT_VERSION: u32 = 1;
+
+/// Why the client could not do what was asked.
+#[derive(Debug)]
+pub enum ClientError {
+    /// The connection failed before or during the handshake.
+    Handshake(HandshakeError),
+    /// The WebSocket could not be opened.
+    Transport(io::Error),
+    /// A frame could not be sent or read.
+    Frame(FrameError),
+    /// A frame was not valid binary XML.
+    Binary(binary::DecodeError),
+    /// A node could not be encoded.
+    Encode(binary::EncodeError),
+    /// The connection ended before the answer came.
+    Closed,
+    /// No answer came within the timeout.
+    Timeout,
+    /// The server answered the request with an error.
+    Server { code: String, text: String },
+    /// The server refused the login: a `failure` node, with its reason.
+    Failure { reason: String, message: String },
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClientError::Handshake(error) => write!(f, "the handshake failed: {error}"),
+            ClientError::Transport(error) => write!(f, "the WebSocket could not be opened: {error}"),
+            ClientError::Frame(error) => write!(f, "a frame failed: {error}"),
+            ClientError::Binary(error) => write!(f, "a frame was not binary XML: {error}"),
+            ClientError::Encode(error) => write!(f, "a node could not be encoded: {error}"),
+            ClientError::Closed => f.write_str("the connection ended before an answer came"),
+            ClientError::Timeout => f.write_str("no answer came in time"),
+            ClientError::Server { code, text } => write!(f, "the server answered {code}: {text}"),
+            ClientError::Failure { reason, message } => write!(f, "the server refused the login ({reason}): {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+impl From<HandshakeError> for ClientError {
+    fn from(error: HandshakeError) -> ClientError {
+        ClientError::Handshake(error)
+    }
+}
+
+impl From<FrameError> for ClientError {
+    fn from(error: FrameError) -> ClientError {
+        ClientError::Frame(error)
+    }
+}
+
+impl From<binary::DecodeError> for ClientError {
+    fn from(error: binary::DecodeError) -> ClientError {
+        ClientError::Binary(error)
+    }
+}
+
+impl From<binary::EncodeError> for ClientError {
+    fn from(error: binary::EncodeError) -> ClientError {
+        ClientError::Encode(error)
+    }
+}
+
+impl From<io::Error> for ClientError {
+    fn from(error: io::Error) -> ClientError {
+        ClientError::Transport(error)
+    }
+}
+
+/// A verifier that accepts every signature. Only for the tests' stand-in
+/// server and for a connection to a server whose certificate you do not
+/// check; the real client passes the XEdDSA verifier of the Signal phase.
+pub struct AcceptAll;
+
+impl SignatureVerifier for AcceptAll {
+    fn verify(&self, _public_key: &[u8; 32], _message: &[u8], _signature: &[u8; 64]) -> bool {
+        true
+    }
+}
+
+/// A connected client: the encrypted frame channel plus the counters and the
+/// pending requests that make it a session.
+pub struct Client<T: Transport> {
+    socket: NoiseFrameSocket<T>,
+    device: Device,
+    /// Nodes read but not yet given to the caller (a reply that arrived
+    /// before the request was registered, or a stray node between answers).
+    inbox: VecDeque<Node>,
+    /// Nodes the server sent that the caller has not seen: `message`,
+    /// `receipt`, `notification`, `stream:error`, `xmlstreamend`, ...
+    events: VecDeque<Node>,
+    next_id: u32,
+    /// Whether the login `success` node was seen.
+    logged_in: bool,
+    /// The `t` attribute of `success` (Unix seconds), when it came.
+    server_time: u64,
+    /// The `lid` attribute of `success`, when it came.
+    lid: String,
+}
+
+impl Client<WebSocketTransport> {
+    /// Open `wss://web.whatsapp.com/ws/chat`, run the Noise handshake with
+    /// this device's Noise key, and send the login `ClientPayload`. `roots`
+    /// are the certificate authorities to trust for the WebSocket's TLS;
+    /// [`crate::roots::system_roots`] reads the system's.
+    ///
+    /// This needs a paired device: `device.id` must be set (the login payload
+    /// carries its user and device parts) and `device.initialized` true. A
+    /// fresh [`Device::generate`] has neither; pairing is the QR flow of the
+    /// roadmap and not implemented yet, so this returns
+    /// [`ClientError::Failure`] with reason `not-paired` for such a device.
+    pub fn connect(device: Device, roots: Arc<client::Roots>, timeout: Duration) -> Result<Client<WebSocketTransport>, ClientError> {
+        if !device.is_registered() {
+            return Err(ClientError::Failure { reason: "not-paired".to_string(), message: "this device has no JID: pair it first".to_string() });
+        }
+        let transport = WebSocketTransport::whatsapp(roots, timeout)?;
+        Client::connect_over(transport, device, &AcceptAll, timeout, None)
+    }
+}
+
+impl<T: Transport> Client<T> {
+    /// Run the handshake over an open transport and send the login payload.
+    ///
+    /// `verifier` checks the server's certificate chain; `now` is Unix seconds
+    /// (pass `None` to use the current time from `std::time::SystemTime`).
+    pub fn connect_over(
+        transport: T,
+        device: Device,
+        verifier: &dyn SignatureVerifier,
+        timeout: Duration,
+        now: Option<u64>,
+    ) -> Result<Client<T>, ClientError> {
+        let payload = login_payload(&device);
+        let now = match now {
+            Some(value) => value,
+            None => current_unix_time(),
+        };
+        let frames = FrameSocket::new(transport);
+        let socket = handshake::client_handshake(frames, &device.noise_key, &payload, &certificate::WA_CERT_PUB_KEY, verifier, now)?;
+        Ok(Client {
+            socket,
+            device,
+            inbox: VecDeque::new(),
+            events: VecDeque::new(),
+            next_id: 0,
+            logged_in: false,
+            server_time: 0,
+            lid: String::new(),
+        })
+    }
+
+    /// The device this client is.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Whether the login `success` node has been seen.
+    pub fn is_logged_in(&self) -> bool {
+        self.logged_in
+    }
+
+    /// The server's clock at `success`, in Unix seconds (0 before it).
+    pub fn server_time(&self) -> u64 {
+        self.server_time
+    }
+
+    /// The LID the server gave in `success`, empty before it.
+    pub fn lid(&self) -> &str {
+        &self.lid
+    }
+
+    /// The next request id: a counter in decimal, unique on this connection.
+    fn next_request_id(&mut self) -> String {
+        self.next_id += 1;
+        format!("{}{}", self.next_id, "")
+    }
+
+    /// Encode and send one node as an encrypted frame.
+    pub fn send_node(&mut self, node: &Node) -> Result<(), ClientError> {
+        let bytes = binary::encode(node)?;
+        self.socket.send(&bytes)?;
+        Ok(())
+    }
+
+    /// Read the next frame and decode it into a node. A frame that is not
+    /// binary XML is an error: the protocol has nothing else on this channel.
+    pub fn recv_node(&mut self) -> Result<Option<Node>, ClientError> {
+        match self.socket.recv()? {
+            None => Ok(None),
+            Some(payload) => Ok(Some(binary::decode(&payload)?)),
+        }
+    }
+
+    /// Send an `iq` and wait for its answer: the node with the same `id` and
+    /// tag `iq`. Nodes that arrive in between are kept: server events go to
+    /// the event queue, an `ack` is noted, a `stream:error` or
+    /// `xmlstreamend` ends the wait as [`ClientError::Closed`] or
+    /// [`ClientError::Failure`].
+    pub fn query(&mut self, node: Node) -> Result<Node, ClientError> {
+        let id = match node.attr_text("id") {
+            Some(id) => id,
+            None => {
+                let id = self.next_request_id();
+                let mut node = node;
+                node.set_attr("id", AttrValue::Text(id.clone()));
+                let _ = self.send_node(&node)?;
+                return self.wait_for(&id);
+            }
+        };
+        self.send_node(&node)?;
+        self.wait_for(&id)
+    }
+
+    /// Send an `iq` with a fresh id, and wait for its answer.
+    pub fn iq(&mut self, namespace: &str, kind: &str, to: &str, content: Vec<Node>) -> Result<Node, ClientError> {
+        let id = self.next_request_id();
+        let mut node = Node::new("iq").attr("id", &id).attr("xmlns", namespace).attr("type", kind);
+        if !to.is_empty() {
+            node = node.attr("to", to);
+        }
+        node = node.children(content);
+        self.send_node(&node)?;
+        self.wait_for(&id)
+    }
+
+    fn wait_for(&mut self, id: &str) -> Result<Node, ClientError> {
+        loop {
+            let node = match self.recv_node()? {
+                Some(node) => node,
+                None => return Err(ClientError::Closed),
+            };
+            if node.tag == "iq" && node.attr_text("id").as_deref() == Some(id) {
+                if node.attr_text("type").as_deref() == Some("error") {
+                    return Err(ClientError::Server {
+                        code: node.attr_text("code").unwrap_or_default(),
+                        text: node.attr_text("text").unwrap_or_default(),
+                    });
+                }
+                return Ok(node);
+            }
+            self.note(node)?;
+        }
+    }
+
+    /// Put a node that is not the answer being waited for where it belongs:
+    /// `success` and `failure` change the session, `ack` is dropped, a
+    /// disconnect node ends the connection, everything else is queued for
+    /// [`Client::next_event`].
+    fn note(&mut self, node: Node) -> Result<(), ClientError> {
+        match node.tag.as_str() {
+            "success" => {
+                self.logged_in = true;
+                if let Some(time) = node.attr_text("t") {
+                    self.server_time = time.parse::<u64>().unwrap_or(0);
+                }
+                if let Some(lid) = node.attr_text("lid") {
+                    self.lid = lid;
+                }
+                self.events.push_back(node);
+                Ok(())
+            }
+            "failure" => Err(ClientError::Failure {
+                reason: node.attr_text("reason").unwrap_or_default(),
+                message: node.attr_text("message").unwrap_or_default(),
+            }),
+            "xmlstreamend" => Err(ClientError::Closed),
+            "stream:error" => Err(ClientError::Failure {
+                reason: node.attr_text("code").unwrap_or_else(|| "stream:error".to_string()),
+                message: node.attr_text("text").unwrap_or_default(),
+            }),
+            "ack" => Ok(()),
+            _ => {
+                self.events.push_back(node);
+                Ok(())
+            }
+        }
+    }
+
+    /// The next server node that is not an answer to an `iq` this client is
+    /// waiting for: messages, receipts, notifications, `success`, pings.
+    /// Reads from the socket when the queue is empty.
+    pub fn next_event(&mut self) -> Result<Option<Node>, ClientError> {
+        if let Some(node) = self.events.pop_front() {
+            return Ok(Some(node));
+        }
+        match self.recv_node()? {
+            None => Ok(None),
+            Some(node) => {
+                match node.tag.as_str() {
+                    "success" => {
+                        self.logged_in = true;
+                        if let Some(time) = node.attr_text("t") {
+                            self.server_time = time.parse::<u64>().unwrap_or(0);
+                        }
+                        if let Some(lid) = node.attr_text("lid") {
+                            self.lid = lid;
+                        }
+                        Ok(Some(node))
+                    }
+                    "failure" => Err(ClientError::Failure {
+                        reason: node.attr_text("reason").unwrap_or_default(),
+                        message: node.attr_text("message").unwrap_or_default(),
+                    }),
+                    "xmlstreamend" => Ok(None),
+                    "stream:error" => Err(ClientError::Failure {
+                        reason: node.attr_text("code").unwrap_or_else(|| "stream:error".to_string()),
+                        message: node.attr_text("text").unwrap_or_default(),
+                    }),
+                    _ => Ok(Some(node)),
+                }
+            }
+        }
+    }
+
+    /// Send a `ping` iq and wait for the `pong`: whatsmeow's keepalive. The
+    /// server answers `<iq type="result"><ping/></iq>`; the answer's child is
+    /// given back.
+    pub fn ping(&mut self) -> Result<Node, ClientError> {
+        let answer = self.iq(PING_NAMESPACE, "get", "s.whatsapp.net", vec![Node::new("ping")])?;
+        match answer.child("ping") {
+            Some(child) => Ok(child.clone()),
+            None => Ok(Node::new("pong")),
+        }
+    }
+
+    /// Tell the server this device is active (or passive), as whatsmeow does
+    /// right after login. The iq is `set` to `s.whatsapp.net` in the
+    /// `passive` namespace with one child, `active` or `passive`.
+    pub fn set_passive(&mut self, passive: bool) -> Result<Node, ClientError> {
+        let tag = if passive { "passive" } else { "active" };
+        self.iq(PASSIVE_NAMESPACE, "set", "s.whatsapp.net", vec![Node::new(tag)])
+    }
+
+    /// Acknowledge a node the server sent: an `ack` with `class` (the node's
+    /// tag), `id`, `to` (the node's `from`), and `participant`/`recipient`
+    /// when the node has them. whatsmeow's `sendAck`.
+    pub fn ack(&mut self, node: &Node) -> Result<(), ClientError> {
+        let mut ack = Node::new("ack");
+        if let Some(id) = node.attr_text("id") {
+            ack = ack.attr("id", &id);
+        }
+        ack = ack.attr("class", &node.tag);
+        if let Some(from) = node.attr_text("from") {
+            ack = ack.attr("to", &from);
+        }
+        if let Some(participant) = node.attr_text("participant") {
+            ack = ack.attr("participant", &participant);
+        }
+        if let Some(recipient) = node.attr_text("recipient") {
+            ack = ack.attr("recipient", &recipient);
+        }
+        if node.tag != "message" {
+            if let Some(kind) = node.attr_text("type") {
+                ack = ack.attr("type", &kind);
+            }
+        }
+        self.send_node(&ack)
+    }
+
+    /// Close the connection.
+    pub fn close(&mut self) -> Result<(), ClientError> {
+        Ok(self.socket.frames().transport().close().map_err(ClientError::Transport)?)
+    }
+
+    /// The encrypted socket underneath, for a caller that needs the raw frames.
+    pub fn socket(&self) -> &NoiseFrameSocket<T> {
+        &self.socket
+    }
+}
+
+/// The login `ClientPayload` of a paired device: the user and device parts of
+/// its JID, `passive` and `pull` true, and the web client's user agent. The
+/// registration payload (with the identity key and signed prekey) is the
+/// Signal phase's job; a fresh, unpaired device cannot log in.
+///
+/// Field numbers follow `WAWebProtobufsWa6.ClientPayload`.
+pub fn login_payload(device: &Device) -> Vec<u8> {
+    let mut payload = proto::Writer::new();
+    payload.varint_field(1, device.id.user_u64());
+    payload.varint_field(2, device.id.device as u64);
+    let mut agent = proto::Writer::new();
+    agent.varint_field(1, 1); // platform: WEB
+    agent.varint_field(3, 0); // release channel: RELEASE
+    agent.string_field(4, "2.3000.1059329154");
+    agent.string_field(5, "000");
+    agent.string_field(6, "000");
+    agent.string_field(7, "0.1");
+    agent.string_field(10, "Desktop");
+    agent.string_field(12, "en");
+    agent.string_field(13, "US");
+    payload.message_field(5, agent.as_bytes());
+    payload.varint_field(6, 1); // connectType: WIFI_UNKNOWN
+    payload.varint_field(7, 1); // connectReason: USER_ACTIVATED
+    payload.varint_field(12, 1); // passive
+    payload.varint_field(13, 1); // pull
+    payload.varint_field(15, 1); // lidDbMigrated
+    payload.varint_field(17, 1); // lc
+    payload.into_bytes()
+}
+
+/// The current Unix time in seconds, or 0 if the clock is before the epoch.
+fn current_unix_time() -> u64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+/// A noise cipher from two raw keys, for a caller that builds its own socket
+/// around the handshake: `(write, read)`.
+pub fn cipher_from_keys(write: &[u8; 32], read: &[u8; 32]) -> NoiseCipher {
+    NoiseCipher::new(write, read)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::{self, Node};
+    use crate::certificate::{encode_certificate, encode_chain, encode_details};
+    use crate::frame::FrameSocket;
+    use crate::noise::{NoiseHandshake, PROTOCOL_NAME, WA_CONN_HEADER};
+    use crate::proto;
+    use crate::store::KeyPair;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    /// One end of an in-memory pipe.
+    struct Endpoint {
+        incoming: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        outgoing: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        closed: Arc<Mutex<bool>>,
+    }
+
+    impl Transport for Endpoint {
+        fn send_binary(&mut self, data: &[u8]) -> io::Result<()> {
+            match self.outgoing.lock() {
+                Ok(mut queue) => {
+                    queue.push_back(data.to_vec());
+                    Ok(())
+                }
+                Err(_) => Err(io::Error::new(io::ErrorKind::Other, "the pipe is poisoned")),
+            }
+        }
+
+        fn recv_binary(&mut self) -> io::Result<Option<Vec<u8>>> {
+            loop {
+                match self.incoming.lock() {
+                    Ok(mut queue) => {
+                        if let Some(message) = queue.pop_front() {
+                            return Ok(Some(message));
+                        }
+                    }
+                    Err(_) => return Err(io::Error::new(io::ErrorKind::Other, "the pipe is poisoned")),
+                }
+                thread::sleep(Duration::from_millis(1));
+                let done = match self.closed.lock() {
+                    Ok(flag) => *flag,
+                    Err(_) => true,
+                };
+                if done {
+                    return Ok(None);
+                }
+            }
+        }
+
+        fn close(&mut self) -> io::Result<()> {
+            if let Ok(mut flag) = self.closed.lock() {
+                *flag = true;
+            }
+            Ok(())
+        }
+    }
+
+    fn pipe_pair() -> (Endpoint, Endpoint, Arc<Mutex<bool>>) {
+        let a_to_b: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let b_to_a: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let closed: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+        (
+            Endpoint { incoming: b_to_a.clone(), outgoing: a_to_b.clone(), closed: closed.clone() },
+            Endpoint { incoming: a_to_b, outgoing: b_to_a, closed: closed.clone() },
+            closed,
+        )
+    }
+
+    fn range32(start: u8) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            out[i] = start + i as u8;
+            i += 1;
+        }
+        out
+    }
+
+    fn cert_chain(server_static: &[u8; 32]) -> Vec<u8> {
+        let inter_key = [0x99u8; 32];
+        let intermediate = encode_certificate(&encode_details(7, 0, &inter_key, 100, 1_000_000), &[0xAAu8; 64]);
+        let leaf = encode_certificate(&encode_details(9, 7, server_static, 100, 1_000_000), &[0xBBu8; 64]);
+        encode_chain(&leaf, &intermediate)
+    }
+
+    /// The server's side of the handshake, then a scripted session: it
+    /// answers the first `ping` iq, sends a `success` node, an encrypted
+    /// `message` node, and a `receipt`, then waits for the client's `ack`.
+    fn run_server(
+        server_transport: Endpoint,
+        server_static: KeyPair,
+        server_ephemeral: KeyPair,
+        expect_payload: Vec<u8>,
+        seen: Arc<Mutex<Vec<Node>>>,
+    ) -> Result<(), String> {
+        let mut frames = FrameSocket::with_header(server_transport, Vec::new());
+        let hello_frame = match frames.recv_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Err("the client sent nothing".to_string()),
+            Err(error) => return Err(format!("server could not read the hello: {error}")),
+        };
+        let hello = match proto::decode_handshake(&hello_frame) {
+            Ok(message) => message,
+            Err(error) => return Err(format!("server could not parse the hello: {error}")),
+        };
+        let client_hello = match hello.client_hello {
+            Some(value) => value,
+            None => return Err("the hello has no clientHello".to_string()),
+        };
+        if client_hello.ephemeral.len() != 32 {
+            return Err("the client ephemeral key is not 32 bytes".to_string());
+        }
+        let mut client_ephemeral = [0u8; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            client_ephemeral[i] = client_hello.ephemeral[i];
+            i += 1;
+        }
+
+        let mut handshake = match NoiseHandshake::start(PROTOCOL_NAME.as_bytes(), &WA_CONN_HEADER) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server noise start: {error}")),
+        };
+        handshake.authenticate(&client_hello.ephemeral);
+        handshake.authenticate(&server_ephemeral.public);
+        if let Err(error) = handshake.mix_shared_secret(&server_ephemeral.secret, &client_ephemeral) {
+            return Err(format!("server ee: {error}"));
+        }
+        let static_ct = match handshake.encrypt(&server_static.public) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server encrypts its static key: {error}")),
+        };
+        if let Err(error) = handshake.mix_shared_secret(&server_static.secret, &client_ephemeral) {
+            return Err(format!("server es: {error}"));
+        }
+        let cert_ct = match handshake.encrypt(&cert_chain(&server_static.public)) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server encrypts its certificate: {error}")),
+        };
+        let reply = proto::encode_server_hello(&server_ephemeral.public, &static_ct, &cert_ct);
+        if let Err(error) = frames.send_frame(&reply) {
+            return Err(format!("server could not send its hello: {error}"));
+        }
+
+        let finish_frame = match frames.recv_frame() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return Err("the client sent no finish".to_string()),
+            Err(error) => return Err(format!("server could not read the finish: {error}")),
+        };
+        let finish_message = match proto::decode_handshake(&finish_frame) {
+            Ok(message) => message,
+            Err(error) => return Err(format!("server could not parse the finish: {error}")),
+        };
+        let finish = match finish_message.client_finish {
+            Some(value) => value,
+            None => return Err("the finish has no clientFinish".to_string()),
+        };
+        let client_static_plain = match handshake.decrypt(&finish.static_key) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server could not decrypt the client static key: {error}")),
+        };
+        if client_static_plain.len() != 32 {
+            return Err("the client static key is not 32 bytes".to_string());
+        }
+        let mut client_static = [0u8; 32];
+        let mut j = 0usize;
+        while j < 32 {
+            client_static[j] = client_static_plain[j];
+            j += 1;
+        }
+        if let Err(error) = handshake.mix_shared_secret(&server_ephemeral.secret, &client_static) {
+            return Err(format!("server se: {error}"));
+        }
+        let payload = match handshake.decrypt(&finish.payload) {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server could not decrypt the client payload: {error}")),
+        };
+        if payload != expect_payload {
+            return Err("the client payload came out different".to_string());
+        }
+        let pair = match handshake.finish_pair() {
+            Ok(value) => value,
+            Err(error) => return Err(format!("server finish: {error}")),
+        };
+        let server_cipher = pair.1;
+        let mut socket = NoiseFrameSocket::new(frames, server_cipher);
+
+        // The session: read one ping iq, answer it, send success, a message
+        // node and a receipt, then read the client's ack and its passive iq.
+        let first = match socket.recv() {
+            Ok(Some(payload)) => match binary::decode(&payload) {
+                Ok(node) => node,
+                Err(error) => return Err(format!("the ping was not a node: {error}")),
+            },
+            Ok(None) => return Err("the client closed before its ping".to_string()),
+            Err(error) => return Err(format!("server could not read the ping: {error}")),
+        };
+        if let Ok(mut list) = seen.lock() {
+            list.push(first.clone());
+        }
+        if first.tag != "iq" {
+            return Err(format!("expected an iq, got a {}", first.tag));
+        }
+        let id = match first.attr_text("id") {
+            Some(id) => id,
+            None => return Err("the ping iq has no id".to_string()),
+        };
+        let pong = Node::new("iq").attr("id", &id).attr("type", "result").attr("from", "s.whatsapp.net").children(vec![Node::new("ping")]);
+        let pong_bytes = match binary::encode(&pong) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(format!("server could not encode the pong: {error}")),
+        };
+        if let Err(error) = socket.send(&pong_bytes) {
+            return Err(format!("server could not send the pong: {error}"));
+        }
+
+        let success = Node::new("success").attr("lid", "12345:1@lid").attr("t", "1700000000");
+        let success_bytes = match binary::encode(&success) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(format!("server could not encode success: {error}")),
+        };
+        if let Err(error) = socket.send(&success_bytes) {
+            return Err(format!("server could not send success: {error}"));
+        }
+
+        let message = Node::new("message").attr("id", "MSG1").attr("from", "628111@s.whatsapp.net").attr("type", "text").attr_child(Node::new("body").attr("id", "M1"));
+        let message_bytes = match binary::encode(&message) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(format!("server could not encode the message: {error}")),
+        };
+        if let Err(error) = socket.send(&message_bytes) {
+            return Err(format!("server could not send the message: {error}"));
+        }
+
+        let receipt = Node::new("receipt").attr("id", "MSG1").attr("from", "628111@s.whatsapp.net").attr("type", "read");
+        let receipt_bytes = match binary::encode(&receipt) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(format!("server could not encode the receipt: {error}")),
+        };
+        if let Err(error) = socket.send(&receipt_bytes) {
+            return Err(format!("server could not send the receipt: {error}"));
+        }
+
+        // The client acks the message and the receipt; read both, then the
+        // passive iq, and answer it.
+        let mut acks = 0usize;
+        while acks < 2 {
+            let node = match socket.recv() {
+                Ok(Some(payload)) => match binary::decode(&payload) {
+                    Ok(node) => node,
+                    Err(error) => return Err(format!("ack was not a node: {error}")),
+                },
+                Ok(None) => return Err("the client closed before its acks".to_string()),
+                Err(error) => return Err(format!("server could not read an ack: {error}")),
+            };
+            if let Ok(mut list) = seen.lock() {
+                list.push(node.clone());
+            }
+            if node.tag != "ack" {
+                return Err(format!("expected an ack, got a {}", node.tag));
+            }
+            acks += 1;
+        }
+        let passive = match socket.recv() {
+            Ok(Some(payload)) => match binary::decode(&payload) {
+                Ok(node) => node,
+                Err(error) => return Err(format!("passive was not a node: {error}")),
+            },
+            Ok(None) => return Err("the client closed before its passive iq".to_string()),
+            Err(error) => return Err(format!("server could not read the passive iq: {error}")),
+        };
+        if let Ok(mut list) = seen.lock() {
+            list.push(passive.clone());
+        }
+        if passive.tag != "iq" || passive.attr_text("xmlns").as_deref() != Some(PASSIVE_NAMESPACE) {
+            return Err(format!("expected the passive iq, got {}", passive.tag));
+        }
+        let passive_id = match passive.attr_text("id") {
+            Some(id) => id,
+            None => return Err("the passive iq has no id".to_string()),
+        };
+        let result = Node::new("iq").attr("id", &passive_id).attr("type", "result").attr("from", "s.whatsapp.net");
+        let result_bytes = match binary::encode(&result) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(format!("server could not encode the result: {error}")),
+        };
+        if let Err(error) = socket.send(&result_bytes) {
+            return Err(format!("server could not send the result: {error}"));
+        }
+        Ok(())
+    }
+
+    fn paired_device() -> Device {
+        let mut device = Device::generate().unwrap();
+        device.noise_key = KeyPair::from_secret(&range32(0x11));
+        device.id = crate::jid::Jid::parse("6281234567:2@s.whatsapp.net").unwrap();
+        device.initialized = true;
+        device
+    }
+
+    #[test]
+    fn the_login_payload_carries_the_user_and_device() {
+        let device = paired_device();
+        let payload = login_payload(&device);
+        assert!(!payload.is_empty());
+        // Field 1 is the user as a varint: tag 0x08, then 6281234567.
+        assert_eq!(payload[0], 0x08);
+        let mut reader = proto::Reader::new(&payload);
+        let (field, wire) = reader.read_tag().unwrap();
+        assert_eq!(field, 1);
+        assert_eq!(wire, proto::WireType::Varint);
+        assert_eq!(reader.read_varint().unwrap(), 6281234567);
+    }
+
+    #[test]
+    fn a_whole_session_over_a_pipe() {
+        let (client_end, server_end, closed) = pipe_pair();
+        let server_static = KeyPair::from_secret(&range32(0x51));
+        let server_ephemeral = KeyPair::from_secret(&range32(0x71));
+        let device = paired_device();
+        let payload = login_payload(&device);
+        let seen: Arc<Mutex<Vec<Node>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let handle = thread::spawn(move || run_server(server_end, server_static, server_ephemeral, payload, seen_clone));
+
+        let mut client = match Client::connect_over(client_end, device, &AcceptAll, Duration::from_secs(5), Some(500)) {
+            Ok(client) => client,
+            Err(error) => panic!("the client could not connect: {error}"),
+        };
+
+        let pong = match client.ping() {
+            Ok(node) => node,
+            Err(error) => panic!("the ping failed: {error}"),
+        };
+        assert_eq!(pong.tag, "ping");
+
+        let first = match client.next_event() {
+            Ok(Some(node)) => node,
+            Ok(None) => panic!("the server closed before success"),
+            Err(error) => panic!("the event failed: {error}"),
+        };
+        assert_eq!(first.tag, "success");
+        assert!(client.is_logged_in());
+        assert_eq!(client.server_time(), 1700000000);
+        assert_eq!(client.lid(), "12345:1@lid");
+
+        let message = match client.next_event() {
+            Ok(Some(node)) => node,
+            Ok(None) => panic!("the server closed before the message"),
+            Err(error) => panic!("the message event failed: {error}"),
+        };
+        assert_eq!(message.tag, "message");
+        assert_eq!(message.attr_text("from").unwrap(), "628111@s.whatsapp.net");
+        assert!(client.ack(&message).is_ok());
+
+        let receipt = match client.next_event() {
+            Ok(Some(node)) => node,
+            Ok(None) => panic!("the server closed before the receipt"),
+            Err(error) => panic!("the receipt event failed: {error}"),
+        };
+        assert_eq!(receipt.tag, "receipt");
+        assert!(client.ack(&receipt).is_ok());
+
+        let answer = match client.set_passive(false) {
+            Ok(node) => node,
+            Err(error) => panic!("the passive iq failed: {error}"),
+        };
+        assert_eq!(answer.tag, "iq");
+        assert_eq!(answer.attr_text("type").as_deref(), Some("result"));
+
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("the server thread failed: {error}"),
+            Err(_) => panic!("the server thread panicked"),
+        }
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded[0].tag, "iq");
+        assert_eq!(recorded[0].attr_text("xmlns").as_deref(), Some(PING_NAMESPACE));
+        let acks: Vec<Node> = recorded.iter().filter(|node| node.tag == "ack").cloned().collect();
+        assert_eq!(acks.len(), 2);
+        assert_eq!(acks[0].attr_text("class").as_deref(), Some("message"));
+        assert_eq!(acks[0].attr_text("to").as_deref(), Some("628111@s.whatsapp.net"));
+        assert_eq!(acks[1].attr_text("class").as_deref(), Some("receipt"));
+        assert_eq!(acks[1].attr_text("type").as_deref(), Some("read"));
+        if let Ok(mut flag) = closed.lock() {
+            *flag = true;
+        }
+    }
+
+    #[test]
+    fn a_failure_node_is_an_error() {
+        let (client_end, server_end, closed) = pipe_pair();
+        let server_static = KeyPair::from_secret(&range32(0x51));
+        let server_ephemeral = KeyPair::from_secret(&range32(0x71));
+        let device = paired_device();
+        let payload = login_payload(&device);
+
+        let handle = thread::spawn(move || -> Result<(), String> {
+            let mut frames = FrameSocket::with_header(server_end, Vec::new());
+            let hello_frame = frames.recv_frame().map_err(|e| e.to_string())?.ok_or("no hello")?;
+            let hello = proto::decode_handshake(&hello_frame).map_err(|e| e.to_string())?;
+            let client_hello = hello.client_hello.ok_or("no clientHello")?;
+            let mut client_ephemeral = [0u8; 32];
+            let mut i = 0usize;
+            while i < 32 {
+                client_ephemeral[i] = client_hello.ephemeral[i];
+                i += 1;
+            }
+            let mut handshake = NoiseHandshake::start(PROTOCOL_NAME.as_bytes(), &WA_CONN_HEADER).map_err(|e| e.to_string())?;
+            handshake.authenticate(&client_hello.ephemeral);
+            handshake.authenticate(&server_ephemeral.public);
+            handshake.mix_shared_secret(&server_ephemeral.secret, &client_ephemeral).map_err(|e| e.to_string())?;
+            let static_ct = handshake.encrypt(&server_static.public).map_err(|e| e.to_string())?;
+            handshake.mix_shared_secret(&server_static.secret, &client_ephemeral).map_err(|e| e.to_string())?;
+            let cert_ct = handshake.encrypt(&cert_chain(&server_static.public)).map_err(|e| e.to_string())?;
+            frames.send_frame(&proto::encode_server_hello(&server_ephemeral.public, &static_ct, &cert_ct)).map_err(|e| e.to_string())?;
+            let finish_frame = frames.recv_frame().map_err(|e| e.to_string())?.ok_or("no finish")?;
+            let finish = proto::decode_handshake(&finish_frame).map_err(|e| e.to_string())?.client_finish.ok_or("no clientFinish")?;
+            let client_static_plain = handshake.decrypt(&finish.static_key).map_err(|e| e.to_string())?;
+            let mut client_static = [0u8; 32];
+            let mut j = 0usize;
+            while j < 32 {
+                client_static[j] = client_static_plain[j];
+                j += 1;
+            }
+            handshake.mix_shared_secret(&server_ephemeral.secret, &client_static).map_err(|e| e.to_string())?;
+            let got_payload = handshake.decrypt(&finish.payload).map_err(|e| e.to_string())?;
+            if got_payload != payload {
+                return Err("the payload came out different".to_string());
+            }
+            let pair = handshake.finish_pair().map_err(|e| e.to_string())?;
+            let mut socket = NoiseFrameSocket::new(frames, pair.1);
+            let failure = Node::new("failure").attr("reason", "401").attr("message", "not authorized");
+            let bytes = binary::encode(&failure).map_err(|e| e.to_string())?;
+            socket.send(&bytes).map_err(|e| e.to_string())?;
+            // Hold the pipe open a little so the client reads the failure.
+            thread::sleep(Duration::from_millis(50));
+            Ok(())
+        });
+
+        let mut client = Client::connect_over(client_end, device, &AcceptAll, Duration::from_secs(5), Some(500)).unwrap();
+        match client.next_event() {
+            Err(ClientError::Failure { reason, message }) => {
+                assert_eq!(reason, "401");
+                assert_eq!(message, "not authorized");
+            }
+            Ok(other) => panic!("expected a failure, got a {} node", other.tag),
+            Err(other) => panic!("expected a failure, got {other}"),
+        }
+        if let Ok(mut flag) = closed.lock() {
+            *flag = true;
+        }
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn an_unpaired_device_is_refused_before_any_socket() {
+        let device = Device::generate().unwrap();
+        let roots = Arc::new(client::Roots::new());
+        match Client::connect(device, roots, Duration::from_secs(1)) {
+            Err(ClientError::Failure { reason, .. }) => assert_eq!(reason, "not-paired"),
+            Err(other) => panic!("expected a not-paired failure, got {other}"),
+            Ok(_) => panic!("an unpaired device connected"),
+        }
+    }
+}

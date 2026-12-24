@@ -1,0 +1,153 @@
+//! Base64 (RFC 4648): what a TLS root bundle is read from and what a client
+//! token is written as.
+//!
+//! WhatsApp has no base64 on the wire, but two places need it around the
+//! protocol: a PEM file of certificate authorities (the example bot reads
+//! `/etc/ssl/certs/ca-certificates.crt`) and the `wa_build_hash`-style blobs
+//! that appear in debug output. Both directions are here so the library does
+//! not need another dependency for them.
+
+/// `data` in base64, padded with `=`.
+pub fn encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < data.len() {
+        let left = data.len() - i;
+        let a = data[i] as u32;
+        let b = if left > 1 { data[i + 1] as u32 } else { 0 };
+        let c = if left > 2 { data[i + 2] as u32 } else { 0 };
+        let n = (a << 16) | (b << 8) | c;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        if left > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if left > 2 {
+            out.push(ALPHABET[n as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+/// The bytes `text` encodes, or `None` when it is not canonical base64: the
+/// right alphabet, padding where it belongs and zero in the unused bits.
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut pad = 0usize;
+    while pad < bytes.len() && bytes[bytes.len() - 1 - pad] == b'=' {
+        pad += 1;
+    }
+    if pad > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut n: u32 = 0;
+        let mut k = 0usize;
+        while k < 4 {
+            let byte = bytes[i + k];
+            let value = match byte {
+                b'A'..=b'Z' => (byte - b'A') as u32,
+                b'a'..=b'z' => (byte - b'a') as u32 + 26,
+                b'0'..=b'9' => (byte - b'0') as u32 + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => 0,
+                _ => return None,
+            };
+            n = (n << 6) | value;
+            k += 1;
+        }
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+/// The bytes of every `-----BEGIN CERTIFICATE-----` block in a PEM file, in
+/// order. Lines outside the blocks (comments, blank lines) are ignored, so
+/// `/etc/ssl/certs/ca-certificates.crt` and a hand-made bundle both read.
+pub fn pem_certificates(text: &str) -> Vec<Vec<u8>> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut out = Vec::new();
+    let mut inside = false;
+    let mut body = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == BEGIN {
+            inside = true;
+            body.clear();
+        } else if trimmed == END {
+            if inside {
+                if let Some(bytes) = decode(&body) {
+                    out.push(bytes);
+                }
+            }
+            inside = false;
+        } else if inside {
+            body.push_str(trimmed);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rfc_4648_examples_round_trip() {
+        let cases: [(&str, &str); 7] = [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ];
+        let mut i = 0usize;
+        while i < cases.len() {
+            let (plain, encoded) = cases[i];
+            assert_eq!(encode(plain.as_bytes()), encoded);
+            assert_eq!(decode(encoded).unwrap(), plain.as_bytes().to_vec());
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn non_canonical_text_is_refused() {
+        assert_eq!(decode("Zg"), None);
+        assert_eq!(decode("Zg="), None);
+        assert_eq!(decode("Z==="), None);
+        assert_eq!(decode("Zm9v!A=="), None);
+        assert_eq!(decode(""), None);
+    }
+
+    #[test]
+    fn a_pem_bundle_gives_each_certificate() {
+        let bundle = "subject=/CN=a\n-----BEGIN CERTIFICATE-----\nZm9v\nYmFy\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nZm9v\n-----END CERTIFICATE-----\n";
+        let certificates = pem_certificates(bundle);
+        assert_eq!(certificates.len(), 2);
+        assert_eq!(certificates[0], b"foobar".to_vec());
+        assert_eq!(certificates[1], b"foo".to_vec());
+        assert!(pem_certificates("no certificate here").is_empty());
+    }
+}

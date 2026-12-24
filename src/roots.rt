@@ -1,0 +1,83 @@
+//! Reading the system's certificate authorities for [`crate::ws_transport`].
+//!
+//! `ws_transport` asks the caller for the roots to trust: Open Rattle's `x509`
+//! has no built-in root store. This module fills that gap for a Linux host:
+//! it reads a PEM bundle (the distribution's `ca-certificates.crt`) with
+//! [`crate::base64::pem_certificates`] and builds a `client::Roots` from it.
+//!
+//! ```no_run
+//! use rattlewa::roots;
+//!
+//! let roots = roots::system_roots().unwrap();
+//! let transport = rattlewa::ws_transport::WebSocketTransport::whatsapp(
+//!     std::sync::Arc::new(roots),
+//!     std::time::Duration::from_secs(30),
+//! )
+//! .unwrap();
+//! # let _ = transport;
+//! ```
+
+use std::sync::Arc;
+
+/// Where the usual Linux distributions keep the PEM bundle. Tried in order.
+pub const SYSTEM_BUNDLES: [&str; 4] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+];
+
+/// The certificate authorities in the first bundle that exists, as DER
+/// certificates. `None` when none of [`SYSTEM_BUNDLES`] can be read or holds
+/// no certificate.
+pub fn system_certificates() -> Option<Vec<Vec<u8>>> {
+    for path in SYSTEM_BUNDLES {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(_) => continue,
+        };
+        let certificates = crate::base64::pem_certificates(&text);
+        if !certificates.is_empty() {
+            return Some(certificates);
+        }
+    }
+    None
+}
+
+/// A `client::Roots` holding every authority in the system bundle.
+pub fn system_roots() -> Result<client::Roots, client::RootsError> {
+    match system_certificates() {
+        Some(certificates) => client::Roots::from_der(certificates.iter().map(|certificate| certificate.as_slice())),
+        None => Ok(client::Roots::new()),
+    }
+}
+
+/// A `client::Roots` from PEM text already in hand: a bundle read from a file
+/// the caller chose, or one embedded in a program.
+pub fn roots_from_pem(text: &str) -> Result<client::Roots, client::RootsError> {
+    let certificates = crate::base64::pem_certificates(text);
+    client::Roots::from_der(certificates.iter().map(|certificate| certificate.as_slice()))
+}
+
+/// The system roots behind an `Arc`, the shape `ws_transport` takes.
+pub fn shared_system_roots() -> Result<Arc<client::Roots>, client::RootsError> {
+    Ok(Arc::new(system_roots()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bundle_list_is_not_empty() {
+        assert!(SYSTEM_BUNDLES.len() >= 1);
+        assert!(SYSTEM_BUNDLES[0].ends_with(".crt"));
+    }
+
+    #[test]
+    fn pem_text_with_no_certificate_gives_empty_roots() {
+        let roots = roots_from_pem("nothing here").unwrap();
+        assert_eq!(roots.len(), 0);
+        assert!(roots.is_empty());
+    }
+}
