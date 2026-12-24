@@ -29,8 +29,8 @@ Done, in the sense that the code and its tests are written:
 
 Still to do in P0:
 
-- [ ] Build with the Rattle compiler and make every test pass. Needs an
-      x86-64 AVX2 machine (see README).
+- [x] Build with the Rattle compiler and make every test pass (45/45, on an
+      Instabox sandbox; see README for the compiler/std/stack combination).
 - [ ] Record one real handshake against `web.whatsapp.com` (with a proxy) and
       replay the server hello in a test, so the parser sees real bytes.
 - [ ] Compare `binary::encode` byte-for-byte with whatsmeow on a corpus of

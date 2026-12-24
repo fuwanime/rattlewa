@@ -35,26 +35,41 @@ Status
 ------
 
 The protocol core is written: everything from the WebSocket and the Noise
-handshake down to the binary XML codec. **Nothing has been compiled yet.**
-The Rattle compiler needs an x86-64 machine with AVX2, 16 GiB of memory and
-about six hours for the first bootstrap; the machine this was written on has
-none of that, so the code is unbuilt and the tests are unrun. Everything the
-test suite checks is written to be checkable by hand and by vector, and the
-two numerical test vectors (the Noise handshake and zlib unpacking) were
-computed independently with Python's `cryptography` and `zlib`.
+handshake down to the binary XML codec. **It compiles with the Rattle
+compiler and its tests pass: 45 of 45**, built and run on an Instabox sandbox
+(4 vCPU, 8 GB, AVX2) with the CI-built compiler artifact at commit
+`a43b4aa87c1c0a1c4d4ce4b2f973978d974b2659`:
+
+    compiler  rattle-a43b4aa87c1c0a1c4d4ce4b2f973978d974b2659 (bootstrap.yml artifact,
+              sha256 of the zip 8054d3fa...fa0b1ee), its std built by stack/rattle-std.sh
+    deps      stack crates at main (0c2948e): crypto, compress, http, http2, ws,
+              runtime, tls, x509, server, client, foreign
+    result    all 11 stack libraries ok, rattlewa ok, 45/45 tests ok
+
+Compiling for the first time took four small fixes to the crate: the
+generated `tokens.rt` had been written with stray commas by an off-by-one in
+the generator, `Node::attr_jid` was defined twice (the builder is now
+`jid_attr`), two error enums needed `#[derive(Debug)]` for
+`std::error::Error`, and one format call used `Display` on `client::Error`,
+which has only `Debug`. No protocol logic changed. Two test expectations
+were corrected against whatsmeow's own behaviour (a JID on the `bot` server
+is a bot; the depth test needed more bytes than it had). The Noise handshake
+vector — computed separately with Python's `cryptography` and `hashlib` —
+matches the Rattle build exactly, and the end-to-end handshake test (client
+and stand-in server in two threads) passes.
 
 | Module | State | Notes |
 |---|---|---|
-| `jid` | written, tests | parse/format regular and AD JIDs, server/JID constants |
+| `jid` | compiled, tests pass | parse/format regular and AD JIDs, server/JID constants |
 | `tokens` | generated | 236 single-byte tokens, 4 × 256 double-byte tokens, dict version 3 |
-| `binary` | written, tests | Node model, encoder, decoder, nibble/hex packing, zlib `unpack` via `compress` |
-| `proto` | written, tests | wire types 0/1/2/5, `HandshakeMessage` (`ClientHello`, `ServerHello`, `ClientFinish`) |
-| `noise` | written, tests | handshake state machine + transport cipher, checked against a reference vector |
-| `certificate` | written, tests | chain parsing, all structural checks; XEdDSA signatures go through `SignatureVerifier` |
-| `frame` | written, tests | 3-byte frames, connection header once, split/rejoined messages, Noise frames |
-| `transport`, `ws_transport` | written | `Transport` trait; `wss://` with TLS 1.3 and X.509 checks from the stack |
-| `store` | written, tests | `Device`, `KeyPair`, `PreKey`, `DeviceStore`, `MemoryStore` |
-| `handshake` | written, tests | full client handshake, end-to-end test with an in-memory server thread |
+| `binary` | compiled, tests pass | Node model, encoder, decoder, nibble/hex packing, zlib `unpack` via `compress` |
+| `proto` | compiled, tests pass | wire types 0/1/2/5, `HandshakeMessage` (`ClientHello`, `ServerHello`, `ClientFinish`) |
+| `noise` | compiled, tests pass | handshake state machine + transport cipher, checked against a reference vector |
+| `certificate` | compiled, tests pass | chain parsing, all structural checks; XEdDSA signatures go through `SignatureVerifier` |
+| `frame` | compiled, tests pass | 3-byte frames, connection header once, split/rejoined messages, Noise frames |
+| `transport`, `ws_transport` | compiled | `Transport` trait; `wss://` with TLS 1.3 and X.509 checks from the stack |
+| `store` | compiled, tests pass | `Device`, `KeyPair`, `PreKey`, `DeviceStore`, `MemoryStore` |
+| `handshake` | compiled, tests pass | full client handshake, end-to-end test with an in-memory server thread |
 
 What is deliberately **not** here yet (see [docs/ROADMAP.md](docs/ROADMAP.md)):
 XEdDSA signing and verification (needed to check the server certificate's
@@ -95,37 +110,46 @@ let encrypted_static = h.decrypt(&server_hello.static_key).unwrap();
 Building
 --------
 
-Everything needs the Rattle compiler, which is built from source:
+The build runs on an x86-64 Linux machine with AVX2: the Rattle compiler
+needs it, and the compiler's own bootstrap (not needed here) wants 16-32 GiB
+and four to six hours. What is needed here is the **prebuilt CI compiler**
+and a checkout of the Rattle repository's `stack/`:
 
-1. Get an x86-64 Linux machine with AVX2, 16 GiB of RAM (32 GiB and 12 cores
-   for the four-to-six-hour bootstrap) and about 10 GiB of disk:
+1. **Compiler and standard library.** `stack/rattle-compiler.sh` on main does
+   exactly this: it asks GitHub for the artifact `rattle-<commit>` left by a
+   `bootstrap.yml` run on main, checks its sha256, and builds `std/` from the
+   library sources of that same commit with `stack/rattle-std.sh`. It needs
+   `gh` with a login (GitHub does not give artifacts to anonymous callers):
    ```
-   git clone https://github.com/openrattleorg/rattle
-   cd rattle/rattle && rustup target add x86_64-unknown-linux-musl && ./bootstrap.sh
+   git clone --depth 1 https://github.com/openrattleorg/rattle
+   rattle/stack/rattle-compiler.sh /data/work/compiler-package
    ```
-   The result is `rattle/build/rattle`. (`stack/rattle-compiler.sh` fetches
-   the compiler the stack's CI uses and `stack/rattle-std.sh` builds `std/`
-   beside it.)
-2. This crate uses Open Rattle's stack crates: `crypto` (SHA-2, HMAC, HKDF,
-   AES-256-GCM, X25519, OS random), `compress` (zlib), `ws`, `tls`, `x509`
-   and `client`. They are part of the Rattle repository (`stack/`), so the
-   build script points at a checkout of it:
+   The pinned commit at the time of writing is `a43b4aa8...`; if the artifact
+   has expired, follow the script's message and name a newer good run.
+2. **Stack sources.** Use `stack/` from **main**, while `std/` comes from the
+   compiler's own commit. The remaining packages (crypto, compress, ws, tls,
+   x509, client and their dependencies) are taken from `stack/` as plain
+   crates; `scripts/build.sh` reads their order and dependencies from
+   `stack/test.sh` and builds the closure of rattlewa's dependencies.
+   (With the `a43b4aa` tree, `stack/http` still carries both `head.rs` and
+   `head.rt` and `stack/runtime` calls `io::Error::last_os_error`, which that
+   compiler's std lacks; both are fixed on main.)
+3. **Build, and test:**
    ```
-   RATTLE_SRC=~/Projects/rattle scripts/build.sh ~/path/to/compiler-package
+   RATTLE_SRC=/path/to/rattle scripts/build.sh /data/work/compiler-package
+   RUN_TESTS=1 RATTLE_SRC=/path/to/rattle scripts/build.sh /data/work/compiler-package
    ```
-   `PACKAGE` is a folder with `rattle` and `std/` in it. The script runs the
-   same `interface` → `bodies` → `object` → `link` steps as
-   `stack/rattle.sh`, in dependency order, all `--unproved`.
-3. To run this crate's tests:
-   ```
-   RUN_TESTS=1 RATTLE_SRC=~/Projects/rattle scripts/build.sh ~/path/to/compiler-package
-   ```
-   The script builds the crate with `--tests`, links `bazel/harness/plain.rt`
-   and runs each `#[test]` in its own process, as `stack/rattle.sh` does.
+   `PACKAGE` is what step 1 made (it holds `rattle` and `std/`). `OUT=dir`
+   picks where artifacts and logs go (default: a fresh directory under
+   `/tmp`). `SKIP_BUILT=1` reuses stack crates already in `OUT/lib` for fast
+   iterations. The script runs the same `interface` → `bodies` → `object` →
+   `link` steps as `stack/rattle.sh`, all `--unproved`; for the tests it
+   builds with `--tests`, links `rattle/bazel/harness/plain.rt` and runs each
+   `#[test]` in its own process.
 
-The script has not been run either: no compiler was available where this crate
-was written. It is a transcription of `stack/rattle.sh`'s proven steps with
-this crate's dependency closure. Build logs go to `$OUT/log`.
+That is exactly how the 45/45 run was made: on an Instabox 4 vCPU / 8 GB
+sandbox, `std/` built in about forty seconds and the whole dependency
+closure plus rattlewa and its tests in a few minutes.
 
 Layout
 ------

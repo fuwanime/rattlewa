@@ -130,6 +130,9 @@ certificate.
 
 ## Testing
 
+All tests below run under the Rattle compiler and pass (45 of 45 in the
+build recorded in the README).
+
 - **Vectors computed elsewhere.** The Noise handshake vector in `noise.rs` was
   computed with Python's `cryptography` (X25519, AESGCM) and `hashlib`
   (HMAC-based HKDF), following the same sequence of operations; the zlib bytes
