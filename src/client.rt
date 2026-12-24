@@ -376,6 +376,14 @@ impl<T: Transport> Client<T> {
         }
     }
 
+    /// Read the next frame and give it back as it came, decoded: the caller
+    /// sorts events from answers itself. [`Client::next_event`] and
+    /// [`Client::query`] are the usual way; this is for a loop that wants the
+    /// raw stream.
+    pub fn read(&mut self) -> Result<Option<Node>, ClientError> {
+        self.recv_node()
+    }
+
     /// Tell the server this device is active (or passive), as whatsmeow does
     /// right after login. The iq is `set` to `s.whatsapp.net` in the
     /// `passive` namespace with one child, `active` or `passive`.
@@ -832,6 +840,9 @@ mod tests {
             Err(error) => panic!("the ping failed: {error}"),
         };
         assert_eq!(pong.tag, "ping");
+        // The server's session nodes are already on the pipe: success, the
+        // message, the receipt. They are queued by the ping's wait, or read
+        // here.
 
         let first = match client.next_event() {
             Ok(Some(node)) => node,
