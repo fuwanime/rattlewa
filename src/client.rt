@@ -233,7 +233,7 @@ impl<T: Transport> Client<T> {
     /// The next request id: a counter in decimal, unique on this connection.
     fn next_request_id(&mut self) -> String {
         self.next_id += 1;
-        format!("{}{}", self.next_id, "")
+        format!("{}", self.next_id)
     }
 
     /// Encode and send one node as an encrypted frame.
@@ -284,6 +284,12 @@ impl<T: Transport> Client<T> {
         self.wait_for(&id)
     }
 
+    /// The id of the last request sent by [`Client::iq`], for a caller that
+    /// wants to see it in a log or match it to a reply by hand.
+    pub fn last_request_id(&self) -> String {
+        format!("{}", self.next_id)
+    }
+
     fn wait_for(&mut self, id: &str) -> Result<Node, ClientError> {
         loop {
             let node = match self.recv_node()? {
@@ -312,7 +318,7 @@ impl<T: Transport> Client<T> {
             "success" => {
                 self.logged_in = true;
                 if let Some(time) = node.attr_text("t") {
-                    self.server_time = time.parse::<u64>().unwrap_or(0);
+                    self.server_time = parse_seconds(&time);
                 }
                 if let Some(lid) = node.attr_text("lid") {
                     self.lid = lid;
@@ -320,6 +326,9 @@ impl<T: Transport> Client<T> {
                 self.events.push_back(node);
                 Ok(())
             }
+            // An answer to an iq nobody is waiting for (the passive/active
+            // iq of a previous connection, a late reply): not an event.
+            "iq" => Ok(()),
             "failure" => Err(ClientError::Failure {
                 reason: node.attr_text("reason").unwrap_or_default(),
                 message: node.attr_text("message").unwrap_or_default(),
@@ -344,33 +353,16 @@ impl<T: Transport> Client<T> {
         if let Some(node) = self.events.pop_front() {
             return Ok(Some(node));
         }
-        match self.recv_node()? {
-            None => Ok(None),
-            Some(node) => {
-                match node.tag.as_str() {
-                    "success" => {
-                        self.logged_in = true;
-                        if let Some(time) = node.attr_text("t") {
-                            self.server_time = time.parse::<u64>().unwrap_or(0);
-                        }
-                        if let Some(lid) = node.attr_text("lid") {
-                            self.lid = lid;
-                        }
-                        Ok(Some(node))
-                    }
-                    "failure" => Err(ClientError::Failure {
-                        reason: node.attr_text("reason").unwrap_or_default(),
-                        message: node.attr_text("message").unwrap_or_default(),
-                    }),
-                    "xmlstreamend" => Ok(None),
-                    "stream:error" => Err(ClientError::Failure {
-                        reason: node.attr_text("code").unwrap_or_else(|| "stream:error".to_string()),
-                        message: node.attr_text("text").unwrap_or_default(),
-                    }),
-                    _ => Ok(Some(node)),
-                }
-            }
+        let node = match self.recv_node()? {
+            Some(node) => node,
+            None => return Ok(None),
+        };
+        let tag = node.tag.clone();
+        self.note(node)?;
+        if tag == "xmlstreamend" {
+            return Ok(None);
         }
+        Ok(self.events.pop_front())
     }
 
     /// Send a `ping` iq and wait for the `pong`: whatsmeow's keepalive. The
@@ -457,6 +449,33 @@ pub fn login_payload(device: &Device) -> Vec<u8> {
     payload.varint_field(15, 1); // lidDbMigrated
     payload.varint_field(17, 1); // lc
     payload.into_bytes()
+}
+
+/// Decimal digits as a number; 0 for anything else. The server's `t`
+/// attribute is Unix seconds, and a value that is not a number is ignored
+/// rather than trusted.
+fn parse_seconds(text: &str) -> u64 {
+    let mut value: u64 = 0;
+    let mut i = 0usize;
+    if text.is_empty() {
+        return 0;
+    }
+    while i < text.len() {
+        let byte = text.as_bytes()[i];
+        if byte < b'0' || byte > b'9' {
+            return 0;
+        }
+        value = match value.checked_mul(10) {
+            Some(value) => value,
+            None => return 0,
+        };
+        value = match value.checked_add((byte - b'0') as u64) {
+            Some(value) => value,
+            None => return 0,
+        };
+        i += 1;
+    }
+    value
 }
 
 /// The current Unix time in seconds, or 0 if the clock is before the epoch.
