@@ -155,6 +155,9 @@ for spec in "${selected_crates[@]}"; do
   else
     src="$(where_of "$name")/src/lib.rs"
   fi
+  if [ -n "${SKIP_BUILT:-}" ] && [ -f "$out/lib/$name.rto" ]; then
+    echo ok > "$out/log/$name.lib"; echo "  $name: ok (cached)"; continue
+  fi
   if build_crate "$name" "$src" "$out/lib" > "$out/log/$name.lib.log" 2>&1; then
     echo ok > "$out/log/$name.lib"; echo "  $name: ok"
   else

@@ -29,6 +29,7 @@ use crate::transport::Transport;
 use std::fmt;
 
 /// Why the handshake did not finish.
+#[derive(Debug)]
 pub enum HandshakeError {
     /// A frame could not be sent or read.
     Frame(FrameError),

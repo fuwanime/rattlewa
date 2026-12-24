@@ -36,6 +36,7 @@ use std::io;
 pub const FRAME_LENGTH_SIZE: usize = 3;
 
 /// Why a frame could not be sent or read.
+#[derive(Debug)]
 pub enum FrameError {
     /// The transport failed.
     Io(io::Error),
