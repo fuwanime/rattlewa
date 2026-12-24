@@ -437,25 +437,38 @@ impl<T: Transport> Client<T> {
 /// Field numbers follow `WAWebProtobufsWa6.ClientPayload`.
 pub fn login_payload(device: &Device) -> Vec<u8> {
     let mut payload = proto::Writer::new();
+    // username = 1, passive = 3, userAgent = 5, webInfo = 6, pushName = 7,
+    // connectType = 12, connectReason = 13, device = 18, pull = 33,
+    // lidDbMigrated = 41.
     payload.varint_field(1, device.id.user_u64());
-    payload.varint_field(2, device.id.device as u64);
+    payload.bool_field(3, true);
     let mut agent = proto::Writer::new();
-    agent.varint_field(1, 1); // platform: WEB
-    agent.varint_field(3, 0); // release channel: RELEASE
-    agent.string_field(4, "2.3000.1059329154");
-    agent.string_field(5, "000");
-    agent.string_field(6, "000");
-    agent.string_field(7, "0.1");
-    agent.string_field(10, "Desktop");
-    agent.string_field(12, "en");
-    agent.string_field(13, "US");
+    agent.varint_field(1, 14); // platform: WEB
+    let mut app_version = proto::Writer::new();
+    app_version.varint_field(1, crate::WA_VERSION_MAJOR as u64);
+    app_version.varint_field(2, crate::WA_VERSION_MINOR as u64);
+    app_version.varint_field(3, crate::WA_VERSION_PATCH as u64);
+    agent.message_field(2, app_version.as_bytes());
+    agent.string_field(3, "000"); // mcc
+    agent.string_field(4, "000"); // mnc
+    agent.string_field(5, "0.1"); // osVersion
+    agent.string_field(7, "Desktop"); // device
+    agent.string_field(8, "0.1"); // osBuildNumber
+    agent.varint_field(10, 0); // releaseChannel: RELEASE
+    agent.string_field(11, "en"); // localeLanguageIso6391
+    agent.string_field(12, "US"); // localeCountryIso31661Alpha2
     payload.message_field(5, agent.as_bytes());
-    payload.varint_field(6, 1); // connectType: WIFI_UNKNOWN
-    payload.varint_field(7, 1); // connectReason: USER_ACTIVATED
-    payload.varint_field(12, 1); // passive
-    payload.varint_field(13, 1); // pull
-    payload.varint_field(15, 1); // lidDbMigrated
-    payload.varint_field(17, 1); // lc
+    let mut web = proto::Writer::new();
+    web.varint_field(4, 0); // webSubPlatform: WEB_BROWSER
+    payload.message_field(6, web.as_bytes());
+    if !device.push_name.is_empty() {
+        payload.string_field(7, &device.push_name);
+    }
+    payload.varint_field(12, 1); // connectType: WIFI_UNKNOWN
+    payload.varint_field(13, 1); // connectReason: USER_ACTIVATED
+    payload.varint_field(18, device.id.device as u64);
+    payload.bool_field(33, true); // pull
+    payload.bool_field(41, true); // lidDbMigrated
     payload.into_bytes()
 }
 
@@ -850,6 +863,61 @@ mod tests {
         assert_eq!(field, 1);
         assert_eq!(wire, proto::WireType::Varint);
         assert_eq!(reader.read_varint().unwrap(), 6281234567);
+    }
+
+    /// Walk a protobuf body and give back `(field, number)` for each field:
+    /// the number for a varint, the bytes for a length-delimited field.
+    fn fields(data: &[u8]) -> Vec<(u32, u64, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut reader = proto::Reader::new(data);
+        while !reader.eof() {
+            let (field, wire) = reader.read_tag().unwrap();
+            let number = match wire {
+                proto::WireType::Varint => reader.read_varint().unwrap(),
+                proto::WireType::LengthDelimited => 0,
+                proto::WireType::Fixed64 => reader.read_fixed64().unwrap(),
+                proto::WireType::Fixed32 => reader.read_fixed32().unwrap() as u64,
+            };
+            let bytes = match wire {
+                proto::WireType::LengthDelimited => reader.read_bytes().unwrap().to_vec(),
+                _ => Vec::new(),
+            };
+            out.push((field, number, bytes));
+        }
+        out
+    }
+
+    fn find<'a>(list: &'a [(u32, u64, Vec<u8>)], field: u32) -> Option<&'a (u32, u64, Vec<u8>)> {
+        for entry in list {
+            if entry.0 == field {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_login_payload_has_the_web_user_agent() {
+        let device = paired_device();
+        let payload = login_payload(&device);
+        let top = fields(&payload);
+        assert_eq!(find(&top, 1).unwrap().1, 6281234567); // username
+        assert_eq!(find(&top, 3).unwrap().1, 1); // passive
+        assert_eq!(find(&top, 33).unwrap().1, 1); // pull
+        assert_eq!(find(&top, 41).unwrap().1, 1); // lidDbMigrated
+        assert_eq!(find(&top, 18).unwrap().1, 2); // device
+        assert_eq!(find(&top, 12).unwrap().1, 1); // connectType
+        assert_eq!(find(&top, 13).unwrap().1, 1); // connectReason
+        let agent = fields(&find(&top, 5).unwrap().2);
+        assert_eq!(find(&agent, 1).unwrap().1, 14); // platform: WEB
+        assert_eq!(find(&agent, 7).unwrap().2, b"Desktop".to_vec());
+        assert_eq!(find(&agent, 11).unwrap().2, b"en".to_vec());
+        let version = fields(&find(&agent, 2).unwrap().2);
+        assert_eq!(find(&version, 1).unwrap().1, 2);
+        assert_eq!(find(&version, 2).unwrap().1, 3000);
+        assert_eq!(find(&version, 3).unwrap().1, 1059329154);
+        let web = fields(&find(&top, 6).unwrap().2);
+        assert_eq!(find(&web, 4).unwrap().1, 0); // WEB_BROWSER
     }
 
     #[test]
