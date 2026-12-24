@@ -1100,14 +1100,15 @@ mod tests {
         assert_eq!(decode(&[0, LIST_8, 1, 19, 1]).unwrap_err(), DecodeError::TrailingBytes(1));
         // Flag 2 says zlib, and these bytes are not a zlib stream.
         assert_eq!(decode(&[2, 1, 2, 3]).unwrap_err(), DecodeError::Compression);
+        // Each level of nesting takes two (LIST_8, 1) pairs: one for the
+        // node's list header and one for the tag list that holds the child.
         let mut deep = vec![0u8];
         let mut i = 0usize;
-        while i < MAX_DEPTH + 4 {
+        while i < 200 {
             deep.push(LIST_8);
             deep.push(1);
             i += 1;
         }
-        assert_eq!(deep.len(), 1 + 2 * (MAX_DEPTH + 4));
         // Reads a list of one node over and over; the depth limit stops it
         // before the bytes run out.
         assert_eq!(decode(&deep).unwrap_err(), DecodeError::TooDeep);

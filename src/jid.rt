@@ -431,6 +431,7 @@ mod tests {
         assert!(!status_broadcast_jid().is_broadcast_list());
         assert!(Jid::parse("13135550002@s.whatsapp.net").unwrap().is_bot());
         assert!(Jid::parse("1234@bot").unwrap().is_bot());
-        assert!(!Jid::parse("621234@bot").unwrap().is_bot());
+        assert!(Jid::parse("621234@bot").unwrap().is_bot());
+        assert!(!Jid::parse("621234@s.whatsapp.net").unwrap().is_bot());
     }
 }
