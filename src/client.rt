@@ -924,7 +924,8 @@ mod tests {
                 assert_eq!(reason, "401");
                 assert_eq!(message, "not authorized");
             }
-            Ok(other) => panic!("expected a failure, got a {} node", other.tag),
+            Ok(Some(other)) => panic!("expected a failure, got a {} node", other.tag),
+            Ok(None) => panic!("expected a failure, the server closed"),
             Err(other) => panic!("expected a failure, got {other}"),
         }
         if let Ok(mut flag) = closed.lock() {
