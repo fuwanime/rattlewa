@@ -65,8 +65,9 @@ for spec in "${all_crates[@]}"; do
   deps_of[$name]=$deps
 done
 
-# The closure of rattlewa's dependencies, in the stack list's order.
-needed=()
+# The closure of rattlewa's dependencies (rattlewa included), in the stack
+# list's order.
+needed=("rattlewa")
 mark() {
   local dep
   for dep in ${deps_of[$1]//,/ }; do
@@ -100,7 +101,7 @@ below_walk() {
 }
 below() { below_seen=; below_walk "$1"; local c; for c in $below_seen; do [ "$c" = "$1" ] || echo "$c"; done; }
 
-first_error() { grep -m1 '^error' "$1" | cut -c1-200; }
+first_error() { grep -m1 -A3 '^error' "$1" | tr '\n' ' ' | tr -s ' ' | cut -c1-300; }
 
 # build_crate NAME ROOT WHERE [--tests]
 build_crate() {
