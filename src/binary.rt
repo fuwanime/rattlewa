@@ -140,7 +140,7 @@ impl Node {
     }
 
     /// The same node with a JID attribute.
-    pub fn attr_jid(mut self, key: &str, value: &Jid) -> Node {
+    pub fn jid_attr(mut self, key: &str, value: &Jid) -> Node {
         self.set_attr(key, AttrValue::Jid(value.clone()));
         self
     }
@@ -1055,16 +1055,16 @@ mod tests {
         let lid = Jid::new_ad("123", 1, 3);
         let group = Jid::parse("120363000000000000@g.us").unwrap();
         let node = Node::new("message")
-            .attr_jid("from", &ad)
-            .attr_jid("participant", &lid)
-            .attr_jid("to", &group);
+            .jid_attr("from", &ad)
+            .jid_attr("participant", &lid)
+            .jid_attr("to", &group);
         let back = decode(&encode(&node).unwrap()).unwrap();
         assert_eq!(back.attr_jid("from"), Some(ad));
         assert_eq!(back.attr_jid("participant"), Some(lid));
         assert_eq!(back.attr_jid("to"), Some(group));
         // The wire keeps a LID JID as its server plus device, not as raw agent 1.
         let from_text = Jid::parse("123.1:3@lid").unwrap();
-        let back = decode(&encode(&Node::new("x").attr_jid("p", &from_text)).unwrap()).unwrap();
+        let back = decode(&encode(&Node::new("x").jid_attr("p", &from_text)).unwrap()).unwrap();
         assert_eq!(back.attr_jid("p").unwrap().as_string(), "123:3@lid");
     }
 
