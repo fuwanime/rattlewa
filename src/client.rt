@@ -562,6 +562,39 @@ mod tests {
         }
     }
 
+    /// The server's transport: the real client puts the four-byte connection
+    /// header in front of its first frame, and WhatsApp's server takes it off
+    /// before the frame layer sees anything. This does the same for the
+    /// stand-in server.
+    struct ServerSide {
+        inner: Endpoint,
+        header_seen: bool,
+    }
+
+    impl Transport for ServerSide {
+        fn send_binary(&mut self, data: &[u8]) -> io::Result<()> {
+            self.inner.send_binary(data)
+        }
+
+        fn recv_binary(&mut self) -> io::Result<Option<Vec<u8>>> {
+            let message = self.inner.recv_binary()?;
+            if !self.header_seen {
+                if let Some(bytes) = &message {
+                    if bytes.len() >= 4 && bytes[0] == b'W' && bytes[1] == b'A' {
+                        self.header_seen = true;
+                        return Ok(Some(bytes[4..].to_vec()));
+                    }
+                }
+                self.header_seen = true;
+            }
+            Ok(message)
+        }
+
+        fn close(&mut self) -> io::Result<()> {
+            self.inner.close()
+        }
+    }
+
     fn pipe_pair() -> (Endpoint, Endpoint, Arc<Mutex<bool>>) {
         let a_to_b: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
         let b_to_a: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -594,7 +627,7 @@ mod tests {
     /// answers the first `ping` iq, sends a `success` node, an encrypted
     /// `message` node, and a `receipt`, then waits for the client's `ack`.
     fn run_server(
-        server_transport: Endpoint,
+        server_transport: ServerSide,
         server_static: KeyPair,
         server_ephemeral: KeyPair,
         expect_payload: Vec<u8>,
@@ -828,7 +861,7 @@ mod tests {
         let payload = login_payload(&device);
         let seen: Arc<Mutex<Vec<Node>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = seen.clone();
-        let handle = thread::spawn(move || run_server(server_end, server_static, server_ephemeral, payload, seen_clone));
+        let handle = thread::spawn(move || run_server(ServerSide { inner: server_end, header_seen: false }, server_static, server_ephemeral, payload, seen_clone));
 
         let mut client = match Client::connect_over(client_end, device, &AcceptAll, Duration::from_secs(5), Some(500)) {
             Ok(client) => client,
@@ -906,7 +939,7 @@ mod tests {
         let payload = login_payload(&device);
 
         let handle = thread::spawn(move || -> Result<(), String> {
-            let mut frames = FrameSocket::with_header(server_end, Vec::new());
+            let mut frames = FrameSocket::with_header(ServerSide { inner: server_end, header_seen: false }, Vec::new());
             let hello_frame = frames.recv_frame().map_err(|e| e.to_string())?.ok_or("no hello")?;
             let hello = proto::decode_handshake(&hello_frame).map_err(|e| e.to_string())?;
             let client_hello = hello.client_hello.ok_or("no clientHello")?;

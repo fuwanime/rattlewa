@@ -68,11 +68,15 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
             n = (n << 6) | value;
             k += 1;
         }
+        // The padding belongs to the last group only: a `=` before it is not
+        // canonical base64. A group in the middle gives three bytes.
+        let last = i + 4 == bytes.len();
+        let group_pad = if last { pad } else { 0 };
         out.push((n >> 16) as u8);
-        if pad < 2 {
+        if group_pad < 2 {
             out.push((n >> 8) as u8);
         }
-        if pad < 1 {
+        if group_pad < 1 {
             out.push(n as u8);
         }
         i += 4;
