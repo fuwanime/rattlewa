@@ -71,12 +71,19 @@ signed prekey.
       string `2@…,3@…,1@…,4@…`, `pair-device-sign`, `pair-success` with the
       account identity, ADV secret key and the server's signed device
       identity; the phone-number pairing code variant.
-- [ ] `login`: `ClientPayload` with username/device, `passive`/`pull`, the
-      `login` iq, `success`, the server's `ib`/`stream:features` handling.
-- [ ] `client`: the connection loop — connect with `WebSocketTransport`,
-      `client_handshake`, then node frames; keepalive ping/iq, `ack` and
-      `receipt` handling, request/response correlation by `id`, reconnect with
-      backoff, event dispatch (typed events as in whatsmeow's `types/events`).
+- [x] `client`: the session loop over the Noise socket — `ping`, the
+      `passive`/`active` iq, `ack` for `message`/`receipt`, `query`/`iq`
+      correlation by id, the event queue, the login `ClientPayload`
+      (`src/client.rt`); the reconnect loop and typed events are still open.
+- [x] `login`: `ClientPayload` with username/device, `passive`/`pull`
+      (login variant only; the registration variant is Signal's).
+- [x] `base64` + `roots`: PEM and the system CA bundle for the TLS side
+      (`src/base64.rt`, `src/roots.rt`).
+- [x] `examples/bot`: a bot over the library; connects to `web.whatsapp.com`
+      for real, gets the server's 401 on an unpaired device.
+- [ ] `client`: the rest of the connection loop — reconnect with backoff,
+      the server's `ib`/`stream:features` handling, typed event dispatch (as
+      in whatsmeow's `types/events`), request timeouts.
 - [ ] `store` back ends: SQLite through the stack's `db` crate; sessions,
       prekeys, identities, app-state keys, contacts, chat settings, message
       secrets.
