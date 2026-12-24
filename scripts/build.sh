@@ -150,7 +150,11 @@ for spec in "${selected_crates[@]}"; do
   if [ -n "$blocked" ]; then
     echo "  $name: skipped, $blocked did not build"; failed=1; continue
   fi
-  src="$(where_of "$name")/src/lib.rs"
+  if [ "$name" = rattlewa ]; then
+    src="$root/src/lib.rt"
+  else
+    src="$(where_of "$name")/src/lib.rs"
+  fi
   if build_crate "$name" "$src" "$out/lib" > "$out/log/$name.lib.log" 2>&1; then
     echo ok > "$out/log/$name.lib"; echo "  $name: ok"
   else
