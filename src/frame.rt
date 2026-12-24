@@ -166,6 +166,11 @@ impl<T: Transport> FrameSocket<T> {
         &self.transport
     }
 
+    /// The transport, borrowed mutably: to close it, or to set a timeout.
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
     /// The transport, given back.
     pub fn into_transport(self) -> T {
         self.transport
@@ -202,6 +207,11 @@ impl<T: Transport> NoiseFrameSocket<T> {
     /// The plain frame socket underneath.
     pub fn frames(&self) -> &FrameSocket<T> {
         &self.frames
+    }
+
+    /// The plain frame socket underneath, borrowed mutably.
+    pub fn frames_mut(&mut self) -> &mut FrameSocket<T> {
+        &mut self.frames
     }
 
     /// The transport, given back.

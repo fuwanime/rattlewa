@@ -420,7 +420,7 @@ impl<T: Transport> Client<T> {
 
     /// Close the connection.
     pub fn close(&mut self) -> Result<(), ClientError> {
-        Ok(self.socket.frames().transport().close().map_err(ClientError::Transport)?)
+        Ok(self.socket.frames_mut().transport_mut().close().map_err(ClientError::Transport)?)
     }
 
     /// The encrypted socket underneath, for a caller that needs the raw frames.
