@@ -176,6 +176,7 @@ fn main() {
 }
 
 /// What the command line said.
+#[derive(Drop)]
 struct Options {
     device_path: String,
     verify_certificate: bool,
