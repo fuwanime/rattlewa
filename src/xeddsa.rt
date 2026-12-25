@@ -937,14 +937,12 @@ mod tests {
         assert_eq!(details.serial, 9);
         assert_eq!(details.issuer_serial, 7);
 
-        // A changed detail no longer verifies: the chain is refused.
-        let bad_details = encode_details(10, 0, &inter_public, 100, 1_000_000);
-        let bad_sig = sign(&authority_secret, &bad_details, &[1u8; 64]);
-        let bad_leaf_details = encode_details(9, 10, &server_public, 100, 1_000_000);
-        let bad_leaf_sig = sign(&inter_secret, &bad_leaf_details, &[2u8; 64]);
+        // A leaf signed by the wrong key (the authority's instead of the
+        // intermediate's) is refused at the leaf signature.
+        let bad_leaf_sig = sign(&authority_secret, &leaf_details, &[2u8; 64]);
         let bad_chain_bytes = encode_chain(
-            &encode_certificate(&bad_leaf_details, &bad_leaf_sig),
-            &encode_certificate(&bad_details, &bad_sig),
+            &encode_certificate(&leaf_details, &bad_leaf_sig),
+            &encode_certificate(&inter_details, &inter_sig),
         );
         let bad_chain = certificate::parse_cert_chain(&bad_chain_bytes).unwrap();
         assert!(certificate::verify_cert_chain(&bad_chain, &server_public, 500, &authority_public, &XEdDSA).is_err());
