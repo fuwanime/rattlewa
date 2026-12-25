@@ -41,7 +41,7 @@ Status
 
 The protocol core is written: everything from the WebSocket and the Noise
 handshake down to the binary XML codec. **It compiles with the Rattle
-compiler and its tests pass: 56 of 56**, built and run on an Instabox sandbox
+compiler and its tests pass: 65 of 65**, built and run on an Instabox sandbox
 (4 vCPU, 8 GB, AVX2) with the CI-built compiler artifact at commit
 `a43b4aa87c1c0a1c4d4ce4b2f973978d974b2659`:
 
@@ -49,7 +49,7 @@ compiler and its tests pass: 56 of 56**, built and run on an Instabox sandbox
               sha256 of the zip 8054d3fa...fa0b1ee), its std built by stack/rattle-std.sh
     deps      stack crates at main (0c2948e): crypto, compress, http, http2, ws,
               runtime, tls, x509, server, client, foreign
-    result    all 11 stack libraries ok, rattlewa ok, 56/56 tests ok
+    result    all 11 stack libraries ok, rattlewa ok, 65/65 tests ok
     example   examples/bot links and runs; a live connection to web.whatsapp.com
               completes the Noise handshake and the server answers the login
               with a 401 (the test device is not paired), as expected
@@ -81,15 +81,17 @@ and stand-in server in two threads) passes.
 | `client` | compiled, tests pass | session loop over the Noise socket: `ping`, `set_passive`, `ack`, `query`/`iq` by id, event queue, login `ClientPayload` |
 | `base64` | compiled, tests pass | RFC 4648 encode/decode, PEM certificate blocks |
 | `roots` | compiled, tests pass | the system CA bundle into `client::Roots` (skips certificates `x509` cannot read) |
+| `xeddsa` | compiled, tests pass | Ed25519 signatures over Curve25519 keys as libsignal makes them; `XEdDSA` is the real `SignatureVerifier` |
+
+The server's Noise certificate is now checked with the real verifier:
+`xeddsa::XEdDSA` against `certificate::WA_CERT_PUB_KEY`, as whatsmeow does.
+A live connection to `web.whatsapp.com` completes the handshake with that
+check enabled and gets the expected 401 for an unpaired test device.
 
 What is deliberately **not** here yet (see [docs/ROADMAP.md](docs/ROADMAP.md)):
-XEdDSA signing and verification (needed to check the server certificate's
-signatures and to sign prekeys), the Signal protocol (X3DH, double ratchet,
-sender keys), the registration `ClientPayload` and `DeviceProps`, pairing
-(the QR flow), message encryption, media and app state. Until the Signal
-phase lands, `certificate::RejectAll` is the only verifier shipped besides
-the client's `AcceptAll`: the handshake will refuse at the certificate, by
-design, rather than trust a server it cannot check.
+the Signal protocol (X3DH, double ratchet, sender keys), the registration
+`ClientPayload` and `DeviceProps`, pairing (the QR flow), message encryption,
+media and app state.
 
 A bot over this library is in [`examples/bot/main.rt`](examples/bot/main.rt).
 It connects for real (TLS, WebSocket, Noise handshake, login payload, ping,

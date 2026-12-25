@@ -29,7 +29,7 @@ Done, in the sense that the code and its tests are written:
 
 Still to do in P0:
 
-- [x] Build with the Rattle compiler and make every test pass (56/56, on an
+- [x] Build with the Rattle compiler and make every test pass (65/65, on an
       Instabox sandbox; see README for the compiler/std/stack combination).
 - [ ] Record one real handshake against `web.whatsapp.com` (with a proxy) and
       replay the server hello in a test, so the parser sees real bytes.
@@ -41,11 +41,11 @@ Still to do in P0:
 This is the phase that unlocks pairing, because a `ClientPayload` carries a
 signed prekey.
 
-- [ ] `signal::xeddsa`: XEdDSA sign and verify over Curve25519 (the libsignal
-      variant: SHA-512, edwards25519, `A` from the Montgomery key). Needed for
-      the certificate chain's two signatures and for signed prekeys.
-      Implement `certificate::SignatureVerifier` with it and make it the
-      default.
+- [x] `xeddsa`: XEdDSA sign and verify over Curve25519 (the libsignal
+      variant: SHA-512, edwards25519, `A` from the Montgomery key), with
+      `XEdDSA` as the `certificate::SignatureVerifier`; checked against
+      libsignal-protocol-go's own signatures and the live WhatsApp server's
+      certificate chain.
 - [ ] `signal::curve`: Curve25519 key types and the domain-separated 33-byte
       serializations (`0x05` DJB keys, `0x15` key bundles).
 - [ ] `signal::messages`: the protobuf messages (`KeyExchangeMessage`,
