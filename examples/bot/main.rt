@@ -21,8 +21,9 @@
 //! `device.json` holds a paired device: its Noise keypair, its Signal identity
 //! keypair, its registration id, its own JID and `initialized: true`. The
 //! format is rattlewa's own and is documented at the top of [`load_device`].
-//! `--verify-cert` makes the server's Noise certificate be checked with the
-//! real WhatsApp authority key instead of [`rattlewa::client::AcceptAll`].
+//! The server's Noise certificate is checked with [`rattlewa::xeddsa::XEdDSA`]
+//! against [`rattlewa::certificate::WA_CERT_PUB_KEY`], the real WhatsApp
+//! authority key: a server that cannot show a valid chain is refused.
 //!
 //! # What this bot cannot do yet, and why
 //!
@@ -45,6 +46,7 @@ use rattlewa::client::{Client, ClientError};
 use rattlewa::jid::Jid;
 use rattlewa::roots;
 use rattlewa::store::{Device, KeyPair};
+use rattlewa::xeddsa::XEdDSA;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -79,7 +81,7 @@ fn main() {
     };
     println!("trusting {} certificate authorities ({skipped} skipped as unreadable)", trusted.len());
 
-    let mut client = match Client::connect(device, Arc::new(trusted), CONNECT_TIMEOUT) {
+    let mut client = match Client::connect_verified(device, Arc::new(trusted), CONNECT_TIMEOUT, &XEdDSA) {
         Ok(client) => client,
         Err(error) => {
             eprintln!("bot: could not connect: {error}");
@@ -197,6 +199,8 @@ impl Options {
                     i += 2;
                 }
                 "--verify-cert" => {
+                    // Kept for old command lines: the verifier is always the
+                    // real XEdDSA one now.
                     verify_certificate = true;
                     i += 1;
                 }
