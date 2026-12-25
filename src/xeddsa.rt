@@ -532,8 +532,7 @@ fn scalar_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
         i += 1;
     }
     if carry != 0 {
-        // 2^256 mod L is small enough to add in one pass.
-        out = scalar_add_small(out, 1);
+        out = scalar_add(out, R256_MOD_L);
     }
     scalar_reduce(out)
 }
@@ -797,7 +796,8 @@ pub fn sign(private: &[u8; 32], message: &[u8], random: &[u8; 64]) -> [u8; 64] {
         signature[32 + i] = s_bytes[i];
         i += 1;
     }
-    s_bytes[31] |= public_key[31] & 0x80;
+    // The sign bit of the Ed25519 public key lives in the top bit of the
+    // last byte of the signature (the high byte of s).
     signature[63] |= public_key[31] & 0x80;
     signature
 }
