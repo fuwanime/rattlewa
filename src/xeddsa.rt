@@ -50,16 +50,6 @@ const L: [u64; 4] = [
     0x1000_0000_0000_0000,
 ];
 
-/// `2^256 mod L`, for reducing a 512-bit hash the slow but simple way: a
-/// 64-byte little-endian number is `low + high * 2^256` with both halves
-/// below `2^256`, and `2^256 mod L` folds the high half in.
-const R256_MOD_L: [u64; 4] = [
-    0xd6ec_3174_8d98_951d,
-    0xc6ef_5bf4_737d_cf70,
-    0xffff_ffff_ffff_fffe,
-    0x0fff_ffff_ffff_ffff,
-];
-
 /// `p = 2^255 - 19`, the field of edwards25519.
 const P: [u64; 4] = [
     0xffff_ffff_ffff_ffed,
@@ -350,22 +340,16 @@ fn fe_sqrt(a: Fe) -> Option<Fe> {
     if fe_eq(fe_square(x), a) {
         return Some(x);
     }
-    // x = x * sqrt(-1)
-    let sqrt_m1 = fe_pow([2, 0, 0, 0], {
-        let mut e = P;
-        e[0] -= 1;
-        // (p-1)/4: shift right by 2
-        let mut out: Fe = [0; 4];
-        let mut carry = 0u64;
-        let mut i = 0usize;
-        while i < 4 {
-            let shifted = (e[i] >> 2) | (carry << 62);
-            carry = e[i] & 3;
-            out[i] = shifted;
-            i += 1;
-        }
-        out
-    });
+    // x = x * sqrt(-1), where sqrt(-1) = 2^((p-1)/4) mod p.
+    let mut exp2 = P;
+    exp2[0] -= 1;
+    // Shift right by 2: (p-1)/4.
+    let mut shift = [0u64; 4];
+    shift[0] = (exp2[0] >> 2) | (exp2[1] << 62);
+    shift[1] = (exp2[1] >> 2) | (exp2[2] << 62);
+    shift[2] = (exp2[2] >> 2) | (exp2[3] << 62);
+    shift[3] = exp2[3] >> 2;
+    let sqrt_m1 = fe_pow([2, 0, 0, 0], shift);
     x = fe_mul(x, sqrt_m1);
     if fe_eq(fe_square(x), a) {
         return Some(x);
@@ -519,7 +503,8 @@ fn scalar_reduce(mut a: [u64; 4]) -> [u64; 4] {
     a
 }
 
-/// `a + b mod L`.
+/// `a + b mod L`. Both below L, so the sum is below 2L < 2^256: one
+/// conditional subtraction is enough, and there is no carry out.
 fn scalar_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
     let mut out: [u64; 4] = [0; 4];
     let mut carry = 0u64;
@@ -531,28 +516,7 @@ fn scalar_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
         carry = if c1 || c2 { 1 } else { 0 };
         i += 1;
     }
-    if carry != 0 {
-        out = scalar_add(out, R256_MOD_L);
-    }
     scalar_reduce(out)
-}
-
-/// Add a small number to a scalar.
-fn scalar_add_small(a: [u64; 4], small: u64) -> [u64; 4] {
-    let mut out = a;
-    let (s, mut carry) = out[0].overflowing_add(small);
-    out[0] = s;
-    let mut i = 1usize;
-    while i < 4 && carry {
-        let (s, c) = out[i].overflowing_add(1);
-        out[i] = s;
-        carry = c;
-        i += 1;
-    }
-    if carry {
-        out = scalar_add_small(out, 1);
-    }
-    out
 }
 
 /// `a - b mod L`.
@@ -581,116 +545,39 @@ fn scalar_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
     out
 }
 
-/// `a * b mod L`, schoolbook with the 512-bit product folded by
-/// `2^256 mod L`.
+/// `a * b mod L`: double-and-add, 256 steps. A signature does two of these;
+/// the clear loop is worth more here than a Barrett reduction nobody can
+/// check by eye.
 fn scalar_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-    let mut t: [u64; 8] = [0; 8];
-    let mut i = 0usize;
-    while i < 4 {
-        let mut carry = 0u64;
-        let mut j = 0usize;
-        while j < 4 {
-            let cur = (t[i + j] as u128) + (a[i] as u128) * (b[j] as u128) + (carry as u128);
-            t[i + j] = cur as u64;
-            carry = (cur >> 64) as u64;
-            j += 1;
-        }
-        let mut k = i + 4;
-        while carry != 0 && k < 8 {
-            let cur = (t[k] as u128) + (carry as u128);
-            t[k] = cur as u64;
-            carry = (cur >> 64) as u64;
-            k += 1;
-        }
-        i += 1;
-    }
-    // Fold the high half: t = low + high * 2^256, and 2^256 = R256_MOD_L
-    // mod L. The product high * R256_MOD_L is 512 bits again; fold it once
-    // more, and the result is below 2L.
-    let high: [u64; 4] = [t[4], t[5], t[6], t[7]];
-    let folded = scalar_mul_wide(high, R256_MOD_L);
-    let mut out: [u64; 4] = [t[0], t[1], t[2], t[3]];
-    let mut carry = 0u64;
-    let mut i = 0usize;
-    while i < 4 {
-        let cur = (out[i] as u128) + (folded.0[i] as u128) + (carry as u128);
-        out[i] = cur as u64;
-        carry = (cur >> 64) as u64;
-        i += 1;
-    }
-    if carry != 0 || folded.1 != 0 {
-        // The overflow past 2^256 is tiny: add it back times R256_MOD_L.
-        let extra = scalar_add_small([folded.1, 0, 0, 0], carry);
-        let extra_folded = scalar_mul(extra, R256_MOD_L);
-        let mut carry2 = 0u64;
-        let mut i = 0usize;
-        while i < 4 {
-            let cur = (out[i] as u128) + (extra_folded[i] as u128) + (carry2 as u128);
-            out[i] = cur as u64;
-            carry2 = (cur >> 64) as u64;
-            i += 1;
+    let mut result: [u64; 4] = [0; 4];
+    let mut bit = 256usize;
+    while bit > 0 {
+        bit -= 1;
+        result = scalar_add(result, result);
+        let word = bit / 64;
+        let offset = bit % 64;
+        if (b[word] >> offset) & 1 == 1 {
+            result = scalar_add(result, a);
         }
     }
-    scalar_reduce(out)
+    result
 }
 
-/// A 512-bit product as `(low 256 bits, high 256 bits)`.
-fn scalar_mul_wide(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
-    let mut t: [u64; 8] = [0; 8];
-    let mut i = 0usize;
-    while i < 4 {
-        let mut carry = 0u64;
-        let mut j = 0usize;
-        while j < 4 {
-            let cur = (t[i + j] as u128) + (a[i] as u128) * (b[j] as u128) + (carry as u128);
-            t[i + j] = cur as u64;
-            carry = (cur >> 64) as u64;
-            j += 1;
-        }
-        let mut k = i + 4;
-        while carry != 0 && k < 8 {
-            let cur = (t[k] as u128) + (carry as u128);
-            t[k] = cur as u64;
-            carry = (cur >> 64) as u64;
-            k += 1;
-        }
-        i += 1;
-    }
-    ([t[0], t[1], t[2], t[3]], t[4])
-}
-
-/// A 512-bit hash mod L, little-endian. `x = low + high * 2^256`; fold the
-/// high half twice, which is enough because `high < 2^256` and
-/// `2^256 mod L` is small.
+/// A 512-bit hash mod L, little-endian: shift the bits in one at a time,
+/// doubling the running value mod L and adding the next bit.
 fn scalar_from_hash(hash: &[u8; 64]) -> [u64; 4] {
-    let mut low: [u64; 4] = [0; 4];
-    let mut high: [u64; 4] = [0; 4];
-    let mut i = 0usize;
-    while i < 4 {
-        let mut word = [0u8; 8];
-        let mut j = 0usize;
-        while j < 8 {
-            word[j] = hash[i * 8 + j];
-            j += 1;
+    let mut result: [u64; 4] = [0; 4];
+    let mut bit = 512usize;
+    while bit > 0 {
+        bit -= 1;
+        let byte = bit / 8;
+        let offset = bit % 8;
+        result = scalar_add(result, result);
+        if (hash[byte] >> offset) & 1 == 1 {
+            result = scalar_add(result, [1, 0, 0, 0]);
         }
-        low[i] = u64::from_le_bytes(word);
-        let mut word2 = [0u8; 8];
-        let mut j2 = 0usize;
-        while j2 < 8 {
-            word2[j2] = hash[32 + i * 8 + j2];
-            j2 += 1;
-        }
-        high[i] = u64::from_le_bytes(word2);
-        i += 1;
     }
-    let (folded_low, folded_high) = scalar_mul_wide(high, R256_MOD_L);
-    let mut out = scalar_add(low, folded_low);
-    if folded_high != 0 {
-        // folded_high * 2^256 again, times R256_MOD_L.
-        let extra = scalar_mul([folded_high, 0, 0, 0], R256_MOD_L);
-        out = scalar_add(out, extra);
-    }
-    scalar_reduce(out)
+    result
 }
 
 /// The 32 little-endian bytes of a scalar.
