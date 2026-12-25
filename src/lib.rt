@@ -73,6 +73,7 @@ pub mod store;
 pub mod tokens;
 pub mod transport;
 pub mod ws_transport;
+pub mod xeddsa;
 
 /// The WhatsApp Web version these defaults follow (whatsmeow's `waVersion` at
 /// the time of writing): 2.3000.1059329154.

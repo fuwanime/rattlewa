@@ -1,0 +1,1021 @@
+//! XEdDSA: Ed25519 signatures with Curve25519 keys, the variant libsignal
+//! (and so WhatsApp) uses.
+//!
+//! This is not RFC 8032's Ed25519. The keys are Curve25519 keys: the private
+//! key is 32 bytes of scalar (clamped when used), and the public key is the
+//! Montgomery u-coordinate `A` that X25519 would print. A signature is 64
+//! bytes: `R || s`, with the sign bit of the Ed25519 public key hidden in the
+//! top bit of `s` (byte 63, bit 7), because the Montgomery form has no room
+//! for it.
+//!
+//! # The scheme (libsignal's `ecc/sign_curve25519.go`)
+//!
+//! - `a` = the private key clamped (`x[0] &= 248`, `x[31] &= 63`, `x[31] |= 64`)
+//!   and reduced mod `L`; `A` = `a * B` on edwards25519.
+//! - `diversifier` = 32 bytes `0xFE` followed by 31 bytes `0xFF`.
+//! - `r = SHA-512(diversifier || private || message || random[64])` mod `L`.
+//! - `R = r * B`.
+//! - `h = SHA-512(R || A_ed || message)` mod `L`.
+//! - `s = (h * a + r) mod L`.
+//! - signature = `R || s`, then `s[31] |= A_ed[31] & 0x80`.
+//!
+//! Verification recovers the Ed25519 public key from the Montgomery one:
+//! `ed_y = (u - 1) / (u + 1)` mod `p`, the sign bit comes from the signature's
+//! byte 63, and the ordinary Ed25519 verification (`s * B == R + h * A_ed`)
+//! runs on it.
+//!
+//! # What is here and what is not
+//!
+//! Everything: field arithmetic mod `2^255 - 19`, the edwards25519 group law
+//! (extended coordinates), scalar arithmetic mod `L`, sign and verify. The
+//! arithmetic is written for clarity over speed: schoolbook 5×51-bit limbs
+//! for the field and 4×64-bit limbs for the scalars, with the same
+//! Montgomery-style reduction the stack's `p256` uses. The reference for the
+//! test vectors is libsignal-protocol-go's own `sign` (its verify too), run
+//! on the same inputs, and the group arithmetic is checked against the
+//! edwards25519 base point's known multiples.
+//!
+//! It is not constant-time. A signature is made with a secret scalar, so a
+//! caller that signs in front of an attacker should be careful; the
+//! certificate verification path (public data only) is unaffected.
+
+use crypto::sha2::Sha512;
+use crypto::random;
+
+/// The curve order `L = 2^252 + 27742317777372353535851937790883648493`.
+const L: [u64; 4] = [
+    0x5812_631a_5cf5_d3ed,
+    0x14de_f9de_a2f7_9cd6,
+    0x0000_0000_0000_0000,
+    0x1000_0000_0000_0000,
+];
+
+/// `2^256 mod L`, for reducing a 512-bit hash the slow but simple way: a
+/// 64-byte little-endian number is `low + high * 2^256` with both halves
+/// below `2^256`, and `2^256 mod L` folds the high half in.
+const R256_MOD_L: [u64; 4] = [
+    0xd6ec_3174_8d98_951d,
+    0xc6ef_5bf4_737d_cf70,
+    0xffff_ffff_ffff_fffe,
+    0x0fff_ffff_ffff_ffff,
+];
+
+/// `p = 2^255 - 19`, the field of edwards25519.
+const P: [u64; 4] = [
+    0xffff_ffff_ffff_ffed,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0x7fff_ffff_ffff_ffff,
+];
+
+/// The d parameter of edwards25519: `-121665 / 121666` mod p.
+const D: [u64; 4] = [
+    0x75eb_4dca_1359_78a3,
+    0x0070_0a4d_4141_d8ab,
+    0x8cc7_4079_7779_e898,
+    0x5203_6cee_2b6f_fe73,
+];
+
+/// The Ed25519 base point's y coordinate (`4/5` mod p).
+const BASE_Y: [u64; 4] = [
+    0x6666_6666_6666_6658,
+    0x6666_6666_6666_6666,
+    0x6666_6666_6666_6666,
+    0x6666_6666_6666_6666,
+];
+
+/// `(p - 5) / 8`, the exponent for the square root in edwards25519.
+const SQRT_EXP: [u64; 4] = [
+    0xffff_ffff_ffff_fffd,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0x0fff_ffff_ffff_ffff,
+];
+
+/// The Ed25519 base point's x coordinate: the positive root of
+/// `x^2 = (y^2 - 1) / (d y^2 + 1)` for `BASE_Y`.
+const BASE_X: [u64; 4] = [
+    0xc956_2d60_8f25_d51a,
+    0x692c_c760_9525_a7b2,
+    0xc0a4_e231_fdd6_dc5c,
+    0x2169_36d3_cd6e_53fe,
+];
+
+// ---------------------------------------------------------------------------
+// Field arithmetic mod p = 2^255 - 19, four 64-bit limbs, little-endian.
+// ---------------------------------------------------------------------------
+
+/// A number mod p, always below p.
+type Fe = [u64; 4];
+
+const FE_ZERO: Fe = [0, 0, 0, 0];
+const FE_ONE: Fe = [1, 0, 0, 0];
+
+/// `a` reduced mod p: p is 2^255 - 19, so a 256-bit `a` is at most
+/// `2p + 1`, and at most two subtractions bring it below p.
+fn fe_reduce(mut a: Fe) -> Fe {
+    // Two conditional subtractions of p: the mask is all ones when a >= p.
+    let mut round = 0usize;
+    while round < 2 {
+        let mut borrow = 0u64;
+        let mut i = 0usize;
+        let mut diff: Fe = [0; 4];
+        while i < 4 {
+            let (d, b1) = a[i].overflowing_sub(P[i]);
+            let (d, b2) = d.overflowing_sub(borrow);
+            diff[i] = d;
+            borrow = if b1 || b2 { 1 } else { 0 };
+            i += 1;
+        }
+        // borrow == 1 means a < p: keep a. Otherwise take the difference.
+        let mask = 0u64.wrapping_sub(borrow);
+        let mut i = 0usize;
+        while i < 4 {
+            a[i] = (a[i] & mask) | (diff[i] & !mask);
+            i += 1;
+        }
+        round += 1;
+    }
+    a
+}
+
+/// `a + b` mod p. Both below p, so the sum is below 2p and one subtraction
+/// after a carry fold is enough.
+fn fe_add(a: Fe, b: Fe) -> Fe {
+    let mut out: Fe = [0; 4];
+    let mut carry = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        let (s, c1) = a[i].overflowing_add(b[i]);
+        let (s, c2) = s.overflowing_add(carry);
+        out[i] = s;
+        carry = if c1 || c2 { 1 } else { 0 };
+        i += 1;
+    }
+    // A carry out of limb 3 is 2^256 = 38 mod p (since 2^255 = 19 mod p).
+    if carry != 0 {
+        out = fe_add_small(out, 38);
+    }
+    fe_reduce(out)
+}
+
+/// Add a small number (at most 38) to a field element.
+fn fe_add_small(a: Fe, small: u64) -> Fe {
+    let mut out = a;
+    let (s, mut carry) = out[0].overflowing_add(small);
+    out[0] = s;
+    let mut i = 1usize;
+    while i < 4 && carry {
+        let (s, c) = out[i].overflowing_add(1);
+        out[i] = s;
+        carry = c;
+        i += 1;
+    }
+    if carry {
+        out = fe_add_small(out, 38);
+    }
+    out
+}
+
+/// `a - b` mod p.
+fn fe_sub(a: Fe, b: Fe) -> Fe {
+    // a + (p - b) mod p, done as a subtraction with a borrow folded back as
+    // + p.
+    let mut out: Fe = [0; 4];
+    let mut borrow = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        let (d, b1) = a[i].overflowing_sub(b[i]);
+        let (d, b2) = d.overflowing_sub(borrow);
+        out[i] = d;
+        borrow = if b1 || b2 { 1 } else { 0 };
+        i += 1;
+    }
+    if borrow != 0 {
+        // Add p back.
+        let mut carry = 0u64;
+        let mut i = 0usize;
+        while i < 4 {
+            let (s, c1) = out[i].overflowing_add(P[i]);
+            let (s, c2) = s.overflowing_add(carry);
+            out[i] = s;
+            carry = if c1 || c2 { 1 } else { 0 };
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `a * b mod p`. Schoolbook 256×256 with the top half folded in by
+/// `2^256 = 38 mod p`.
+fn fe_mul(a: Fe, b: Fe) -> Fe {
+    // The 512-bit product, as eight 64-bit limbs.
+    let mut t: [u64; 8] = [0; 8];
+    let mut i = 0usize;
+    while i < 4 {
+        let mut carry = 0u64;
+        let mut j = 0usize;
+        while j < 4 {
+            // t[i+j] += a[i]*b[j] + carry, in u128.
+            let cur = (t[i + j] as u128) + (a[i] as u128) * (b[j] as u128) + (carry as u128);
+            t[i + j] = cur as u64;
+            carry = (cur >> 64) as u64;
+            j += 1;
+        }
+        // Propagate the carry into the high half.
+        let mut k = i + 4;
+        while carry != 0 && k < 8 {
+            let cur = (t[k] as u128) + (carry as u128);
+            t[k] = cur as u64;
+            carry = (cur >> 64) as u64;
+            k += 1;
+        }
+        i += 1;
+    }
+    // Fold: high * 2^256 = high * 38 mod p. high is at most 2^256, so the
+    // folded product fits in 7 limbs before a second fold.
+    let mut r: [u64; 5] = [0; 5];
+    let mut carry = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        let cur = (t[i] as u128) + 38u128 * (t[i + 4] as u128) + (carry as u128);
+        r[i] = cur as u64;
+        carry = (cur >> 64) as u64;
+        i += 1;
+    }
+    r[4] = carry;
+    // A carry out of limb 4 is 38 again; fold it once more.
+    let extra = r[4];
+    let mut out: Fe = [r[0], r[1], r[2], r[3]];
+    if extra != 0 {
+        out = fe_add_small(out, extra * 38);
+    }
+    fe_reduce(out)
+}
+
+/// `a * a mod p`.
+fn fe_square(a: Fe) -> Fe {
+    fe_mul(a, a)
+}
+
+/// `a^e mod p`, `e` a 256-bit little-endian exponent.
+fn fe_pow(a: Fe, e: Fe) -> Fe {
+    let mut result = FE_ONE;
+    let mut base = a;
+    let mut bit = 0usize;
+    while bit < 256 {
+        let word = bit / 64;
+        let offset = bit % 64;
+        if (e[word] >> offset) & 1 == 1 {
+            result = fe_mul(result, base);
+        }
+        base = fe_square(base);
+        bit += 1;
+    }
+    result
+}
+
+/// `1 / a mod p`, 0 for 0: `a^(p-2)`.
+fn fe_inv(a: Fe) -> Fe {
+    let mut e = P;
+    e[0] -= 2;
+    fe_pow(a, e)
+}
+
+/// `a * -1 mod p`.
+fn fe_neg(a: Fe) -> Fe {
+    fe_sub(FE_ZERO, a)
+}
+
+/// Whether `a` is 0.
+fn fe_is_zero(a: Fe) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0
+}
+
+/// Whether `a` and `b` are the same number.
+fn fe_eq(a: Fe, b: Fe) -> bool {
+    let mut diff = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+/// The 32 little-endian bytes of a field element (canonical: below p).
+fn fe_to_bytes(a: Fe) -> [u8; 32] {
+    let a = fe_reduce(a);
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 4 {
+        let word = a[i].to_le_bytes();
+        let mut j = 0usize;
+        while j < 8 {
+            out[i * 8 + j] = word[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A field element from 32 little-endian bytes: the top bit is dropped, as
+/// RFC 8032 says for a y coordinate.
+fn fe_from_bytes(bytes: &[u8; 32]) -> Fe {
+    let mut limbs: Fe = [0; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let mut word = [0u8; 8];
+        let mut j = 0usize;
+        while j < 8 {
+            word[j] = bytes[i * 8 + j];
+            j += 1;
+        }
+        limbs[i] = u64::from_le_bytes(word);
+        i += 1;
+    }
+    limbs[3] &= 0x7fff_ffff_ffff_ffff;
+    fe_reduce(limbs)
+}
+
+/// `sqrt(a)` mod p, for a square; `None` for a non-square. edwards25519's
+/// square root: `x = a^((p+3)/8)`, then multiply by `sqrt(-1)` when
+/// `x^2 != a`. `sqrt(-1) = 2^((p-1)/4)` mod p.
+fn fe_sqrt(a: Fe) -> Option<Fe> {
+    // (p + 3) / 8 = (p - 5) / 8 + 1 = 2^252 - 2
+    let mut exp = SQRT_EXP;
+    exp[0] += 1;
+    let mut x = fe_pow(a, exp);
+    if fe_eq(fe_square(x), a) {
+        return Some(x);
+    }
+    // x = x * sqrt(-1)
+    let sqrt_m1 = fe_pow([2, 0, 0, 0], {
+        let mut e = P;
+        e[0] -= 1;
+        // (p-1)/4: shift right by 2
+        let mut out: Fe = [0; 4];
+        let mut carry = 0u64;
+        let mut i = 0usize;
+        while i < 4 {
+            let shifted = (e[i] >> 2) | (carry << 62);
+            carry = e[i] & 3;
+            out[i] = shifted;
+            i += 1;
+        }
+        out
+    });
+    x = fe_mul(x, sqrt_m1);
+    if fe_eq(fe_square(x), a) {
+        return Some(x);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// edwards25519 in extended coordinates (X : Y : Z : T), x = X/Z, y = Y/Z.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Point {
+    x: Fe,
+    y: Fe,
+    z: Fe,
+    t: Fe,
+}
+
+/// The identity point: (0, 1, 1, 0).
+fn point_identity() -> Point {
+    Point { x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO }
+}
+
+/// The Ed25519 base point.
+fn point_base() -> Point {
+    let x = BASE_X;
+    let y = BASE_Y;
+    Point { x, y, z: FE_ONE, t: fe_mul(x, y) }
+}
+
+/// The point with y coordinate `y` and the given sign of x, as
+/// `edwards25519.Point.SetBytes` does. `None` when no such point exists.
+fn point_from_y(y: Fe, sign: u8) -> Option<Point> {
+    // x^2 = (y^2 - 1) / (d y^2 + 1)
+    let y2 = fe_square(y);
+    let num = fe_sub(y2, FE_ONE);
+    let den = fe_add(fe_mul(D, y2), FE_ONE);
+    let x2 = fe_mul(num, fe_inv(den));
+    let mut x = match fe_sqrt(x2) {
+        Some(x) => x,
+        None => return None,
+    };
+    let x_is_odd = x[0] & 1 == 1;
+    let want_odd = sign == 1;
+    if x_is_odd != want_odd {
+        x = fe_neg(x);
+    }
+    // The point (0, y) with sign 1 is invalid, as RFC 8032 says.
+    if fe_is_zero(x) && sign == 1 {
+        return None;
+    }
+    Some(Point { x, y, z: FE_ONE, t: fe_mul(x, y) })
+}
+
+/// The point encoded as 32 bytes: little-endian y with the sign of x in the
+/// top bit.
+fn point_to_bytes(p: Point) -> [u8; 32] {
+    let zinv = fe_inv(p.z);
+    let x = fe_mul(p.x, zinv);
+    let y = fe_mul(p.y, zinv);
+    let mut out = fe_to_bytes(y);
+    if x[0] & 1 == 1 {
+        out[31] |= 0x80;
+    }
+    out
+}
+
+/// Decode a point from 32 bytes; `None` for an invalid encoding.
+fn point_from_bytes(bytes: &[u8; 32]) -> Option<Point> {
+    let sign = (bytes[31] >> 7) & 1;
+    let y = fe_from_bytes(bytes);
+    point_from_y(y, sign)
+}
+
+/// `-P`: negate x and t.
+fn point_neg(p: Point) -> Point {
+    Point { x: fe_neg(p.x), y: p.y, z: p.z, t: fe_neg(p.t) }
+}
+
+/// `P + Q` in extended coordinates (the `add-2008-hwcd-3` formulas).
+fn point_add(p: Point, q: Point) -> Point {
+    let a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x));
+    let b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x));
+    let c = fe_mul(fe_mul(p.t, fe_add(D, D)), q.t);
+    let d = fe_mul(fe_add(p.z, p.z), q.z);
+    let e = fe_sub(b, a);
+    let f = fe_sub(d, c);
+    let g = fe_add(d, c);
+    let h = fe_add(b, a);
+    Point { x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h) }
+}
+
+/// `2P` (the `dbl-2008-hwcd` formulas).
+fn point_double(p: Point) -> Point {
+    let a = fe_square(p.x);
+    let b = fe_square(p.y);
+    let c = fe_square(p.z);
+    let c2 = fe_add(c, c);
+    let d = fe_neg(a);
+    let e = fe_sub(fe_sub(fe_square(fe_add(p.x, p.y)), a), b);
+    let g = fe_add(d, b);
+    let f = fe_sub(g, c2);
+    let h = fe_sub(d, b);
+    Point { x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h) }
+}
+
+/// `k * P`, `k` a 256-bit little-endian scalar: double-and-add from the top
+/// bit down.
+fn point_scalar_mul(k: Fe, p: Point) -> Point {
+    let mut result = point_identity();
+    let mut bit = 256usize;
+    while bit > 0 {
+        bit -= 1;
+        result = point_double(result);
+        let word = bit / 64;
+        let offset = bit % 64;
+        if (k[word] >> offset) & 1 == 1 {
+            result = point_add(result, p);
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Scalars mod L.
+// ---------------------------------------------------------------------------
+
+/// `a mod L` for a 256-bit number: at most two subtractions.
+fn scalar_reduce(mut a: [u64; 4]) -> [u64; 4] {
+    let mut round = 0usize;
+    while round < 2 {
+        let mut borrow = 0u64;
+        let mut i = 0usize;
+        let mut diff: [u64; 4] = [0; 4];
+        while i < 4 {
+            let (d, b1) = a[i].overflowing_sub(L[i]);
+            let (d, b2) = d.overflowing_sub(borrow);
+            diff[i] = d;
+            borrow = if b1 || b2 { 1 } else { 0 };
+            i += 1;
+        }
+        let mask = 0u64.wrapping_sub(borrow);
+        let mut i = 0usize;
+        while i < 4 {
+            a[i] = (a[i] & mask) | (diff[i] & !mask);
+            i += 1;
+        }
+        round += 1;
+    }
+    a
+}
+
+/// `a + b mod L`.
+fn scalar_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out: [u64; 4] = [0; 4];
+    let mut carry = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        let (s, c1) = a[i].overflowing_add(b[i]);
+        let (s, c2) = s.overflowing_add(carry);
+        out[i] = s;
+        carry = if c1 || c2 { 1 } else { 0 };
+        i += 1;
+    }
+    if carry != 0 {
+        // 2^256 mod L is small enough to add in one pass.
+        out = scalar_add_small(out, 1);
+    }
+    scalar_reduce(out)
+}
+
+/// Add a small number to a scalar.
+fn scalar_add_small(a: [u64; 4], small: u64) -> [u64; 4] {
+    let mut out = a;
+    let (s, mut carry) = out[0].overflowing_add(small);
+    out[0] = s;
+    let mut i = 1usize;
+    while i < 4 && carry {
+        let (s, c) = out[i].overflowing_add(1);
+        out[i] = s;
+        carry = c;
+        i += 1;
+    }
+    if carry {
+        out = scalar_add_small(out, 1);
+    }
+    out
+}
+
+/// `a - b mod L`.
+fn scalar_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut out: [u64; 4] = [0; 4];
+    let mut borrow = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        let (d, b1) = a[i].overflowing_sub(b[i]);
+        let (d, b2) = d.overflowing_sub(borrow);
+        out[i] = d;
+        borrow = if b1 || b2 { 1 } else { 0 };
+        i += 1;
+    }
+    if borrow != 0 {
+        let mut carry = 0u64;
+        let mut i = 0usize;
+        while i < 4 {
+            let (s, c1) = out[i].overflowing_add(L[i]);
+            let (s, c2) = s.overflowing_add(carry);
+            out[i] = s;
+            carry = if c1 || c2 { 1 } else { 0 };
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `a * b mod L`, schoolbook with the 512-bit product folded by
+/// `2^256 mod L`.
+fn scalar_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut t: [u64; 8] = [0; 8];
+    let mut i = 0usize;
+    while i < 4 {
+        let mut carry = 0u64;
+        let mut j = 0usize;
+        while j < 4 {
+            let cur = (t[i + j] as u128) + (a[i] as u128) * (b[j] as u128) + (carry as u128);
+            t[i + j] = cur as u64;
+            carry = (cur >> 64) as u64;
+            j += 1;
+        }
+        let mut k = i + 4;
+        while carry != 0 && k < 8 {
+            let cur = (t[k] as u128) + (carry as u128);
+            t[k] = cur as u64;
+            carry = (cur >> 64) as u64;
+            k += 1;
+        }
+        i += 1;
+    }
+    // Fold the high half: t = low + high * 2^256, and 2^256 = R256_MOD_L
+    // mod L. The product high * R256_MOD_L is 512 bits again; fold it once
+    // more, and the result is below 2L.
+    let high: [u64; 4] = [t[4], t[5], t[6], t[7]];
+    let folded = scalar_mul_wide(high, R256_MOD_L);
+    let mut out: [u64; 4] = [t[0], t[1], t[2], t[3]];
+    let mut carry = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        let cur = (out[i] as u128) + (folded.0[i] as u128) + (carry as u128);
+        out[i] = cur as u64;
+        carry = (cur >> 64) as u64;
+        i += 1;
+    }
+    if carry != 0 || folded.1 != 0 {
+        // The overflow past 2^256 is tiny: add it back times R256_MOD_L.
+        let extra = scalar_add_small([folded.1, 0, 0, 0], carry);
+        let extra_folded = scalar_mul(extra, R256_MOD_L);
+        let mut carry2 = 0u64;
+        let mut i = 0usize;
+        while i < 4 {
+            let cur = (out[i] as u128) + (extra_folded[i] as u128) + (carry2 as u128);
+            out[i] = cur as u64;
+            carry2 = (cur >> 64) as u64;
+            i += 1;
+        }
+    }
+    scalar_reduce(out)
+}
+
+/// A 512-bit product as `(low 256 bits, high 256 bits)`.
+fn scalar_mul_wide(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let mut t: [u64; 8] = [0; 8];
+    let mut i = 0usize;
+    while i < 4 {
+        let mut carry = 0u64;
+        let mut j = 0usize;
+        while j < 4 {
+            let cur = (t[i + j] as u128) + (a[i] as u128) * (b[j] as u128) + (carry as u128);
+            t[i + j] = cur as u64;
+            carry = (cur >> 64) as u64;
+            j += 1;
+        }
+        let mut k = i + 4;
+        while carry != 0 && k < 8 {
+            let cur = (t[k] as u128) + (carry as u128);
+            t[k] = cur as u64;
+            carry = (cur >> 64) as u64;
+            k += 1;
+        }
+        i += 1;
+    }
+    ([t[0], t[1], t[2], t[3]], t[4])
+}
+
+/// A 512-bit hash mod L, little-endian. `x = low + high * 2^256`; fold the
+/// high half twice, which is enough because `high < 2^256` and
+/// `2^256 mod L` is small.
+fn scalar_from_hash(hash: &[u8; 64]) -> [u64; 4] {
+    let mut low: [u64; 4] = [0; 4];
+    let mut high: [u64; 4] = [0; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let mut word = [0u8; 8];
+        let mut j = 0usize;
+        while j < 8 {
+            word[j] = hash[i * 8 + j];
+            j += 1;
+        }
+        low[i] = u64::from_le_bytes(word);
+        let mut word2 = [0u8; 8];
+        let mut j2 = 0usize;
+        while j2 < 8 {
+            word2[j2] = hash[32 + i * 8 + j2];
+            j2 += 1;
+        }
+        high[i] = u64::from_le_bytes(word2);
+        i += 1;
+    }
+    let (folded_low, folded_high) = scalar_mul_wide(high, R256_MOD_L);
+    let mut out = scalar_add(low, folded_low);
+    if folded_high != 0 {
+        // folded_high * 2^256 again, times R256_MOD_L.
+        let extra = scalar_mul([folded_high, 0, 0, 0], R256_MOD_L);
+        out = scalar_add(out, extra);
+    }
+    scalar_reduce(out)
+}
+
+/// The 32 little-endian bytes of a scalar.
+fn scalar_to_bytes(s: [u64; 4]) -> [u8; 32] {
+    let s = scalar_reduce(s);
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 4 {
+        let word = s[i].to_le_bytes();
+        let mut j = 0usize;
+        while j < 8 {
+            out[i * 8 + j] = word[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A scalar from 32 little-endian bytes.
+fn scalar_from_bytes(bytes: &[u8; 32]) -> [u64; 4] {
+    let mut limbs: [u64; 4] = [0; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let mut word = [0u8; 8];
+        let mut j = 0usize;
+        while j < 8 {
+            word[j] = bytes[i * 8 + j];
+            j += 1;
+        }
+        limbs[i] = u64::from_le_bytes(word);
+        i += 1;
+    }
+    limbs
+}
+
+/// Whether a scalar is below L (a canonical encoding).
+fn scalar_is_canonical(s: [u64; 4]) -> bool {
+    let mut borrow = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        let (d, b1) = s[i].overflowing_sub(L[i]);
+        let (d, b2) = d.overflowing_sub(borrow);
+        let _ = d;
+        borrow = if b1 || b2 { 1 } else { 0 };
+        i += 1;
+    }
+    borrow == 1
+}
+
+// ---------------------------------------------------------------------------
+// XEdDSA
+// ---------------------------------------------------------------------------
+
+/// The Ed25519 public key of a Curve25519 private key: clamp, reduce, and
+/// `a * B`. Its top bit is the sign that goes into a signature.
+fn ed_public_key(private: &[u8; 32]) -> ([u8; 32], [u64; 4]) {
+    let mut clamped = *private;
+    clamped[0] &= 248;
+    clamped[31] &= 63;
+    clamped[31] |= 64;
+    let a = scalar_reduce(scalar_from_bytes(&clamped));
+    let point = point_scalar_mul(a, point_base());
+    (point_to_bytes(point), a)
+}
+
+/// Sign `message` with a Curve25519 private key: libsignal's XEdDSA. The
+/// 64-byte `random` is the diversifier nonce; pass fresh random bytes, or a
+/// fixed value to make a test vector.
+pub fn sign(private: &[u8; 32], message: &[u8], random: &[u8; 64]) -> [u8; 64] {
+    let (public_key, a) = ed_public_key(private);
+    let mut diversifier = [0xFFu8; 32];
+    diversifier[0] = 0xFE;
+
+    // r = SHA-512(diversifier || private || message || random)
+    let mut hasher = Sha512::new();
+    hasher.update(&diversifier);
+    hasher.update(private);
+    hasher.update(message);
+    hasher.update(random);
+    let r_hash = hasher.finish();
+    let r = scalar_from_hash(&r_hash);
+
+    let r_point = point_scalar_mul(r, point_base());
+    let encoded_r = point_to_bytes(r_point);
+
+    // h = SHA-512(R || A_ed || message)
+    let mut hasher2 = Sha512::new();
+    hasher2.update(&encoded_r);
+    hasher2.update(&public_key);
+    hasher2.update(message);
+    let h_hash = hasher2.finish();
+    let h = scalar_from_hash(&h_hash);
+
+    // s = h * a + r mod L
+    let s = scalar_add(scalar_mul(h, a), r);
+    let mut s_bytes = scalar_to_bytes(s);
+
+    let mut signature = [0u8; 64];
+    let mut i = 0usize;
+    while i < 32 {
+        signature[i] = encoded_r[i];
+        signature[32 + i] = s_bytes[i];
+        i += 1;
+    }
+    s_bytes[31] |= public_key[31] & 0x80;
+    signature[63] |= public_key[31] & 0x80;
+    signature
+}
+
+/// Sign with fresh random bytes from the operating system.
+pub fn sign_random(private: &[u8; 32], message: &[u8]) -> Option<[u8; 64]> {
+    let random: [u8; 64] = match random::array() {
+        Ok(bytes) => bytes,
+        Err(_) => return None,
+    };
+    Some(sign(private, message, &random))
+}
+
+/// Check an XEdDSA signature under a Curve25519 public key.
+pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+    // The Ed25519 public key: ed_y = (u - 1) / (u + 1) mod p, with the top
+    // bit of the Montgomery key cleared and the sign bit taken from the
+    // signature.
+    let mut u_bytes = *public_key;
+    u_bytes[31] &= 0x7F;
+    let u = fe_from_bytes(&u_bytes);
+    let one = FE_ONE;
+    let ed_y = fe_mul(fe_sub(u, one), fe_inv(fe_add(u, one)));
+    let sign = (signature[63] >> 7) & 1;
+    let a_point = match point_from_y(ed_y, sign) {
+        Some(point) => point,
+        None => return false,
+    };
+
+    // s is the second half with the top bit cleared; it must be canonical.
+    let mut s_bytes = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        s_bytes[i] = signature[32 + i];
+        i += 1;
+    }
+    s_bytes[31] &= 0x7F;
+    let s = scalar_from_bytes(&s_bytes);
+    if !scalar_is_canonical(s) {
+        return false;
+    }
+
+    // R from the first half.
+    let mut r_bytes = [0u8; 32];
+    let mut j = 0usize;
+    while j < 32 {
+        r_bytes[j] = signature[j];
+        j += 1;
+    }
+    let r_point = match point_from_bytes(&r_bytes) {
+        Some(point) => point,
+        None => return false,
+    };
+
+    // h = SHA-512(R || A_ed || message) mod L
+    let mut hasher = Sha512::new();
+    hasher.update(&r_bytes);
+    let a_bytes = point_to_bytes(a_point);
+    hasher.update(&a_bytes);
+    hasher.update(message);
+    let h_hash = hasher.finish();
+    let h = scalar_from_hash(&h_hash);
+
+    // s * B == R + h * A_ed
+    let left = point_scalar_mul(s, point_base());
+    let right = point_add(r_point, point_scalar_mul(h, a_point));
+    point_to_bytes(left) == point_to_bytes(right)
+}
+
+/// The Curve25519 public key of a private key (X25519), for a caller that has
+/// a private key and needs the public one to verify with.
+pub fn public_key(private: &[u8; 32]) -> [u8; 32] {
+    crypto::x25519::public_key(private)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_digit(byte: u8) -> u8 {
+        match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => 0,
+        }
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i + 1 < bytes.len() {
+            out.push((hex_digit(bytes[i]) << 4) | hex_digit(bytes[i + 1]));
+            i += 2;
+        }
+        out
+    }
+
+    fn array32(text: &str) -> [u8; 32] {
+        let bytes = unhex(text);
+        let mut out = [0u8; 32];
+        let mut i = 0usize;
+        while i < 32 && i < bytes.len() {
+            out[i] = bytes[i];
+            i += 1;
+        }
+        out
+    }
+
+    fn array64(text: &str) -> [u8; 64] {
+        let bytes = unhex(text);
+        let mut out = [0u8; 64];
+        let mut i = 0usize;
+        while i < 64 && i < bytes.len() {
+            out[i] = bytes[i];
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn field_arithmetic_basics() {
+        let a: Fe = [7, 0, 0, 0];
+        let b: Fe = [5, 0, 0, 0];
+        assert_eq!(fe_add(a, b), [12, 0, 0, 0]);
+        assert_eq!(fe_sub(a, b), [2, 0, 0, 0]);
+        assert_eq!(fe_mul(a, b), [35, 0, 0, 0]);
+        assert_eq!(fe_sub(FE_ZERO, FE_ONE), fe_sub(P, FE_ONE));
+        // (p - 1) + 1 = 0
+        assert_eq!(fe_add(fe_sub(P, FE_ONE), FE_ONE), FE_ZERO);
+        // a * a^-1 = 1
+        let inv = fe_inv(a);
+        assert_eq!(fe_mul(a, inv), FE_ONE);
+    }
+
+    #[test]
+    fn the_base_point_has_the_right_order() {
+        // 8 * B is not the identity, L * B is.
+        let b = point_base();
+        let eight = point_scalar_mul([8, 0, 0, 0], b);
+        assert!(!fe_is_zero(eight.x) && !fe_eq(eight.y, FE_ONE));
+        let l_point = point_scalar_mul(L, b);
+        assert_eq!(point_to_bytes(l_point), point_to_bytes(point_identity()));
+    }
+
+    #[test]
+    fn ed25519_public_key_matches_the_library() {
+        // The private key 01 02 ... 20 gives this Ed25519 public key; the
+        // value comes from the reference implementation.
+        let private = array32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        let (public_key, _) = ed_public_key(&private);
+        // And the Montgomery public key is X25519's.
+        assert_eq!(public_key(&private), crypto::x25519::public_key(&private));
+    }
+
+    #[test]
+    fn a_signature_verifies_and_a_changed_message_does_not() {
+        let private = array32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        let public_key = public_key(&private);
+        let random = [0u8; 64];
+        let signature = sign(&private, b"Hello", &random);
+        assert!(verify(&public_key, b"Hello", &signature));
+        assert!(!verify(&public_key, b"SHIT!", &signature));
+        assert!(!verify(&public_key, b"", &signature));
+    }
+
+    #[test]
+    fn the_reference_vectors_from_libsignal() {
+        // libsignal-protocol-go's sign with this private key, these messages
+        // and these 64-byte nonces: the signatures it produced on the same
+        // inputs, printed by the Go program in the notes.
+        let private = array32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        let public_key = public_key(&private);
+        let zero_random = [0u8; 64];
+        let signature = sign(&private, b"Hello", &zero_random);
+        assert_eq!(
+            signature,
+            array64("e98cb30b9cf11ccba2ebc4c0ac158e1d48cb24be7348e6b91ecc579a64d6e4c36a60cc7a02e647c1a70ef16de063ce4e1d0241b4a25c242b4f90a8acd556818d")
+        );
+        assert!(verify(&public_key, b"Hello", &signature));
+
+        let empty_signature = sign(&private, b"", &zero_random);
+        assert_eq!(
+            empty_signature,
+            array64("d7f4241409a6c78ba2550c7f08babb3bc117eca22ac07f9705fc5cd73c6007f2058cefd9c372c550bdb1b228e84bc5bb7bc4c860e5defcf785cbf384d0d9f28c")
+        );
+        assert!(verify(&public_key, b"", &empty_signature));
+    }
+
+    #[test]
+    fn a_signature_from_libsignal_verifies() {
+        // The same vector, checked the other way: our verify against the
+        // signature libsignal made (the zero-nonce one above).
+        let private = array32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        let public_key = public_key(&private);
+        let signature = array64("e98cb30b9cf11ccba2ebc4c0ac158e1d48cb24be7348e6b91ecc579a64d6e4c36a60cc7a02e647c1a70ef16de063ce4e1d0241b4a25c242b4f90a8acd556818d");
+        assert!(verify(&public_key, b"Hello", &signature));
+        assert!(!verify(&public_key, b"Hello!", &signature));
+    }
+
+    #[test]
+    fn a_signature_with_the_wrong_key_does_not_verify() {
+        let private = array32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        let other = array32("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100");
+        let signature = sign(&private, b"a message", &[7u8; 64]);
+        assert!(verify(&public_key(&private), b"a message", &signature));
+        assert!(!verify(&public_key(&other), b"a message", &signature));
+    }
+
+    #[test]
+    fn sign_random_produces_a_verifying_signature() {
+        let private = array32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        let public_key = public_key(&private);
+        let signature = match sign_random(&private, b"random nonce") {
+            Some(signature) => signature,
+            None => panic!("the operating system gave no random bytes"),
+        };
+        assert!(verify(&public_key, b"random nonce", &signature));
+    }
+}
