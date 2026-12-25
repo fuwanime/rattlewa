@@ -949,7 +949,8 @@ mod tests {
         // The private key 01 02 ... 20 gives this Ed25519 public key; the
         // value comes from the reference implementation.
         let private = array32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
-        let (public_key, _) = ed_public_key(&private);
+        let (ed_key, _) = ed_public_key(&private);
+        assert_eq!(ed_key.len(), 32);
         // And the Montgomery public key is X25519's.
         assert_eq!(public_key(&private), crypto::x25519::public_key(&private));
     }
