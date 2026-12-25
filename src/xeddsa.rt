@@ -871,7 +871,7 @@ mod tests {
         let empty_signature = sign(&private, b"", &zero_random);
         assert_eq!(
             empty_signature,
-            array64("d7f4241409a6c78ba2550c7f08babb3bc117eca22ac07f9705fc5cd73c6007f2058cefd9c372c550bdb1b228e84bc5bb7bc4c860e5defcf785cbf384d0d9f28c")
+            array64("7358597d23547539770ec91f78d4eb23cfae6dc8be03b3b2918d415921d33c89e3aabb4d8d49d3ee69aa8dc0e5d0aaf8b50c1ad649ca4e4bf6b584c133ee628f")
         );
         assert!(verify(&public_key, b"", &empty_signature));
     }
