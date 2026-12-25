@@ -754,6 +754,22 @@ pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bo
     point_to_bytes(left) == point_to_bytes(right)
 }
 
+/// The XEdDSA verifier the certificate chain and the handshake want: the
+/// `SignatureVerifier` of [`crate::certificate`], backed by [`verify`].
+///
+/// This is the real one. Pass it to
+/// [`crate::handshake::client_handshake`] or
+/// [`crate::client::Client::connect_verified`] and the server's Noise
+/// certificate is checked against [`crate::certificate::WA_CERT_PUB_KEY`] and
+/// the intermediate's key, exactly as whatsmeow checks it.
+pub struct XEdDSA;
+
+impl crate::certificate::SignatureVerifier for XEdDSA {
+    fn verify(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+        verify(public_key, message, signature)
+    }
+}
+
 /// The Curve25519 public key of a private key (X25519), for a caller that has
 /// a private key and needs the public one to verify with.
 pub fn public_key(private: &[u8; 32]) -> [u8; 32] {
@@ -894,6 +910,44 @@ mod tests {
         let signature = sign(&private, b"a message", &[7u8; 64]);
         assert!(verify(&public_key(&private), b"a message", &signature));
         assert!(!verify(&public_key(&other), b"a message", &signature));
+    }
+
+    #[test]
+    fn the_verifier_checks_a_certificate_chain_like_whatsmeow() {
+        // A certificate chain whose signatures are real XEdDSA signatures by
+        // the authority and the intermediate keys, made with `sign`.
+        use crate::certificate::{self, encode_certificate, encode_chain, encode_details, SignatureVerifier};
+        let authority_secret = array32("0a0b0c0d0e0f101112131415161718191a1b1c1d1e1e1f2021222324252627");
+        let authority_public = public_key(&authority_secret);
+        let inter_secret = array32("3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50");
+        let inter_public = public_key(&inter_secret);
+        let server_secret = array32("5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70");
+        let server_public = public_key(&server_secret);
+
+        let inter_details = encode_details(7, 0, &inter_public, 100, 1_000_000);
+        let inter_sig = sign(&authority_secret, &inter_details, &[1u8; 64]);
+        let leaf_details = encode_details(9, 7, &server_public, 100, 1_000_000);
+        let leaf_sig = sign(&inter_secret, &leaf_details, &[2u8; 64]);
+        let chain_bytes = encode_chain(
+            &encode_certificate(&leaf_details, &leaf_sig),
+            &encode_certificate(&inter_details, &inter_sig),
+        );
+        let chain = certificate::parse_cert_chain(&chain_bytes).unwrap();
+        let details = certificate::verify_cert_chain(&chain, &server_public, 500, &authority_public, &XEdDSA).unwrap();
+        assert_eq!(details.serial, 9);
+        assert_eq!(details.issuer_serial, 7);
+
+        // A changed detail no longer verifies: the chain is refused.
+        let bad_details = encode_details(10, 0, &inter_public, 100, 1_000_000);
+        let bad_sig = sign(&authority_secret, &bad_details, &[1u8; 64]);
+        let bad_leaf_details = encode_details(9, 10, &server_public, 100, 1_000_000);
+        let bad_leaf_sig = sign(&inter_secret, &bad_leaf_details, &[2u8; 64]);
+        let bad_chain_bytes = encode_chain(
+            &encode_certificate(&bad_leaf_details, &bad_leaf_sig),
+            &encode_certificate(&bad_details, &bad_sig),
+        );
+        let bad_chain = certificate::parse_cert_chain(&bad_chain_bytes).unwrap();
+        assert!(certificate::verify_cert_chain(&bad_chain, &server_public, 500, &authority_public, &XEdDSA).is_err());
     }
 
     #[test]
